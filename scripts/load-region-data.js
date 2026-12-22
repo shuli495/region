@@ -1,3 +1,7 @@
+const {
+    readVersionState,
+    recordGlobalVersion,
+} = require('../dist/app/service/GlobalVersion');
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
@@ -35,7 +39,9 @@ async function load(connection, input, patchDirectory) {
             throw new Error('其他更新正在运行，请稍后重试');
         locked = true;
         await connection.beginTransaction();
+        const globalBefore = await readVersionState(connection);
         for (const table of [
+            'region_global_version',
             'data_version',
             'region_patch',
             'region_data_release',
@@ -83,6 +89,7 @@ async function load(connection, input, patchDirectory) {
         const [[count]] = await connection.query(
             'SELECT COUNT(*) AS n FROM region',
         );
+        await recordGlobalVersion(connection, globalBefore);
         await connection.commit();
         return { region: Number(count.n), patches, missing_parents: 0 };
     } catch (error) {

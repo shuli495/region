@@ -1,0 +1,197 @@
+{
+  "format": 1,
+  "releases": [
+    {
+      "kind": "base",
+      "version": "v20261027",
+      "previous": null,
+      "bytes": 36019991,
+      "sha256": "7149c7c6f313bb3d870907133d9e996545e96f71c6676641e9d45ae297e465c7",
+      "created": "2026-12-21T12:02:22.622Z",
+      "versions": [
+        20230423,
+        2026102600,
+        2026102797
+      ],
+      "digest": "5e6f87229c878ef6b3b7ace90c6f147c04bf5c79448412f8966dc74151f26f8c",
+      "count": 1284456,
+      "added": 1284456,
+      "changed": 0,
+      "removed": 0
+    },
+    {
+      "kind": "update",
+      "version": "v20261221",
+      "previous": "v20261027",
+      "file": "v20261221.jsonl.gz",
+      "bytes": 18045842,
+      "sha256": "c271b6df62a61418610660f89c2120da0d54094c59382203e39ebc291b48d5cb",
+      "created": "2026-12-21T12:03:45.364Z",
+      "versions": [
+        20230423,
+        2026121987,
+        2026122015
+      ],
+      "digest": "7c9d4cc0e566f0a6e8b52809143b018d3f5533f1fb18886915424b2ac067a905",
+      "count": 1452121,
+      "added": 289985,
+      "changed": 342262,
+      "removed": 122320,
+      "full": {
+        "parts": [
+          {
+            "file": "version-001-d0d937eb1488.jsonl.gz",
+            "sha256": "d0d937eb1488c050071d0c3b51150f2d455b8e5175d61362e94f1f5e92bdd939",
+            "bytes": 13880,
+            "rows": 0
+          },
+          {
+            "file": "cn_village-001-02228b499fef.jsonl.gz",
+            "sha256": "02228b499fef5e5c137bf58329420e0ae6316a8daf23b6d4746d6bf42f3bf034",
+            "bytes": 2656347,
+            "rows": 100000
+          },
+          {
+            "file": "cn_village-002-fd5d8688f8c6.jsonl.gz",
+            "sha256": "fd5d8688f8c6e1255549c0aaa8fd1253633692028b89889b824acc1d4559cae9",
+            "bytes": 2600013,
+            "rows": 100000
+          },
+          {
+            "file": "cn_village-003-821a9c1bbbc6.jsonl.gz",
+            "sha256": "821a9c1bbbc6eb8f7a737cae0e22be5b6421c4d41a7c3d51ed9e5440563cc4ed",
+            "bytes": 2535122,
+            "rows": 100000
+          },
+          {
+            "file": "cn_village-004-43e847cb6a93.jsonl.gz",
+            "sha256": "43e847cb6a93ed26b8e3eee0c860182f03ca2b82c59eb4558a2b694be0ccf1fd",
+            "bytes": 2550940,
+            "rows": 100000
+          },
+          {
+            "file": "cn_village-005-be6babf04373.jsonl.gz",
+            "sha256": "be6babf04373593f2ec2c9ba64fa0afef6a78d49b26ceacfd26e048abcc9de10",
+            "bytes": 2585382,
+            "rows": 100000
+          },
+          {
+            "file": "cn_village-006-12e1700dff5a.jsonl.gz",
+            "sha256": "12e1700dff5accd99fb726785787dc37d3eadb88c952d18f19a89ed36926b3e9",
+            "bytes": 2605084,
+            "rows": 100000
+          },
+          {
+            "file": "ot_village-001-5a183f58437a.jsonl.gz",
+            "sha256": "5a183f58437ae37f5e5a013d127a3ea18e28ea4795ff6fa736b80ef48f8c66f3",
+            "bytes": 2774193,
+            "rows": 100000
+          },
+          {
+            "file": "ot_village-002-2a5472c0e72d.jsonl.gz",
+            "sha256": "2a5472c0e72da0a3eb48cfac90c4d3e51b32735dc948ef92b8cd93c33f6a9f37",
+            "bytes": 2625176,
+            "rows": 100000
+          },
+          {
+            "file": "ot_village-003-218d86245947.jsonl.gz",
+            "sha256": "218d86245947a186baf9afb61c4d24306af7bc02fb96857620922e5e3879f9d6",
+            "bytes": 2668540,
+            "rows": 100000
+          },
+          {
+            "file": "ot_area-001-472e937ddd8a.jsonl.gz",
+            "sha256": "472e937ddd8a4e428f652a2ebc1dd4d4dfe0c6554de384b3109b3f2402a422b1",
+            "bytes": 2864735,
+            "rows": 100000
+          },
+          {
+            "file": "ot_street-001-c74978ebfd36.jsonl.gz",
+            "sha256": "c74978ebfd36fb53c34f9ceed33749b04f8edc2a7508124791dbdff44a7210f0",
+            "bytes": 2819571,
+            "rows": 100000
+          },
+          {
+            "file": "ot_street-002-b2b425cbd04c.jsonl.gz",
+            "sha256": "b2b425cbd04c99520f2b6e6761281ca2cc5e32f96f14f112c5a0b9e767b87eee",
+            "bytes": 2281794,
+            "rows": 100000
+          },
+          {
+            "file": "continent-001-560460613826.jsonl.gz",
+            "sha256": "560460613826e608894e53390060411b44ae3fa19ce954ed948e9c7207e42348",
+            "bytes": 300,
+            "rows": 7
+          },
+          {
+            "file": "country-001-57dc9a13c7a0.jsonl.gz",
+            "sha256": "57dc9a13c7a0ff6a8217c46c82633328a6f0a1bb22e2aeb264a253f29a545d8c",
+            "bytes": 11194,
+            "rows": 197
+          },
+          {
+            "file": "cn_province-001-33c9dc56d98d.jsonl.gz",
+            "sha256": "33c9dc56d98d26bd57fd93d70227310f7077344791fd5a3b697055109e203297",
+            "bytes": 1638,
+            "rows": 34
+          },
+          {
+            "file": "cn_city-001-647cc6eb6715.jsonl.gz",
+            "sha256": "647cc6eb67157ac032c35c1650670a6286578525cc8668a5987f03c231d36c5c",
+            "bytes": 16526,
+            "rows": 355
+          },
+          {
+            "file": "cn_area-001-b16991d9a989.jsonl.gz",
+            "sha256": "b16991d9a989c0b528c8027d9302e3149e93b2d7a65d48c2c60752334448509a",
+            "bytes": 128516,
+            "rows": 3148
+          },
+          {
+            "file": "cn_street-001-9dec08750205.jsonl.gz",
+            "sha256": "9dec08750205a4be9f9f9adf40fd88f2e08383c3d39687c92983c7cb8c8728f2",
+            "bytes": 1589030,
+            "rows": 42632
+          },
+          {
+            "file": "cn_village-007-08c776bb4d5d.jsonl.gz",
+            "sha256": "08c776bb4d5dc43ea55468152093d831eef766ee289821d9a77d1d8475afa90e",
+            "bytes": 553864,
+            "rows": 20609
+          },
+          {
+            "file": "ot_province-001-e5b5942d11f8.jsonl.gz",
+            "sha256": "e5b5942d11f8dcabe9172d9f37bc6f20ba3a732fe338baf59d63f1e928979b77",
+            "bytes": 151824,
+            "rows": 3472
+          },
+          {
+            "file": "ot_city-001-24d36f542e56.jsonl.gz",
+            "sha256": "24d36f542e56a97ab54f2ba5b9c7fd1de4c013dad36eef6887f9b496c90463ed",
+            "bytes": 1503452,
+            "rows": 46278
+          },
+          {
+            "file": "ot_village-004-740089b12693.jsonl.gz",
+            "sha256": "740089b12693439cad8b2dac08ee43d1bea14660d771ad19105d00d9ed7bfda0",
+            "bytes": 1957490,
+            "rows": 64078
+          },
+          {
+            "file": "ot_area-002-7ec3d54390cd.jsonl.gz",
+            "sha256": "7ec3d54390cd604f04e0f602ef1ea1528b11376fe3ced5f8ffcec7ea96e7135e",
+            "bytes": 1746544,
+            "rows": 66552
+          },
+          {
+            "file": "ot_street-003-dbeb447e5456.jsonl.gz",
+            "sha256": "dbeb447e54568848e464e4b8679656ead76fee97513128359a58f63f2d98490c",
+            "bytes": 124132,
+            "rows": 4759
+          }
+        ],
+        "bytes": 39365287
+      }
+    }
+  ]
+}

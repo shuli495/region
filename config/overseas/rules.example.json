@@ -1,0 +1,23 @@
+{
+    "XX": {
+        "priority": 1,
+        "osm_extract": "replace-with-extract-id",
+        "levels": {
+            "osm": {
+                "admin:4": 310,
+                "admin:6": 620,
+                "admin:8": 710
+            },
+            "geonames": {
+                "ADM1": 310,
+                "ADM2": 620,
+                "ADM3": 710
+            }
+        },
+        "owners": {
+            "310": "osm",
+            "620": "osm",
+            "710": "osm"
+        }
+    }
+}

@@ -31,7 +31,7 @@ test('region query uses parent cursor index shape', async () => {
     assert.match(calls[0].sql, /r\.parent_id = \?.*r\.id > \?.*LIMIT 3$/);
     assert.deepEqual(calls[0].values, [10, 5]);
     assert.deepEqual(result, {
-        records: [{ id: 11 }, { id: 12 }],
+        records: [{ id: 11, logo: '/region-logos/world.svg' }, { id: 12, logo: '/region-logos/world.svg' }],
         has_more: true,
         next_after_id: 12,
     });

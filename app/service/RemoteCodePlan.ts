@@ -3,6 +3,7 @@ export function planRemoteCodes(
     existing: any[],
     remote: any[],
     countryId: number,
+    confirmed = new Map<number, string>(),
 ) {
     const level = (n: number) => (n < 500 ? 1 : n < 600 ? 2 : n < 700 ? 3 : 4);
     const byCode = new Map(existing.map((r) => [r.code, r]));
@@ -20,12 +21,20 @@ export function planRemoteCodes(
     }
     const used = new Set<number>();
     const assigned = new Map<string, any>();
+    for (const r of existing) {
+        const target = confirmed.get(r.id);
+        if (!target) continue;
+        if (assigned.has(target)) throw new Error('重复的已核实编号');
+        assigned.set(target, r);
+        used.add(r.id);
+    }
     // 父节点先于子节点，跨父级时只采用地市/省内双向唯一名称匹配。
     for (const row of remote) {
+        if (assigned.has(row.code)) continue;
         const key = `${row.level}:${row.name}`;
         const all = (localNames.get(key) || []).filter((r) => !used.has(r.id));
         const parentId = row.parent
-            ? assigned.get(row.parent)?.id ?? byCode.get(row.parent)?.id
+            ? (assigned.get(row.parent)?.id ?? byCode.get(row.parent)?.id)
             : countryId;
         let candidates = all.filter((r) => r.parent_id === parentId);
         if (candidates.length > 1) {
@@ -83,7 +92,7 @@ export function planRemoteCodes(
     for (const row of remote.filter((r) => !assigned.has(r.code))) {
         const old = byCode.get(row.code);
         const parentId = row.parent
-            ? assigned.get(row.parent)?.id ?? byCode.get(row.parent)?.id
+            ? (assigned.get(row.parent)?.id ?? byCode.get(row.parent)?.id)
             : countryId;
         if (
             old &&

@@ -1,7 +1,30 @@
+import {
+    GLOBAL_VERSION_SCHEMA,
+    readVersionState,
+    recordGlobalVersion,
+    globalVersionPage,
+    setupGlobalVersionSchema,
+} from './GlobalVersion';
+import { regionDescriptions } from './ConflictReview';
+import {
+    REVIEW_SCHEMA,
+    reviewHash,
+    reviewImages,
+    operationImages,
+    mergeReviewImages,
+    saveReview,
+    completeReview,
+    parseReview,
+    type ReviewImage,
+} from './ChangeReview';
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool, PoolConnection } from 'mysql2/promise';
+import { FILE_SCHEMA, queueRelease, flushExports } from './DataFiles';
 
 export const HISTORY_SCHEMA = [
+    GLOBAL_VERSION_SCHEMA,
+    ...FILE_SCHEMA,
+    ...REVIEW_SCHEMA,
     `CREATE TABLE IF NOT EXISTS region_data_release (
         version INT UNSIGNED PRIMARY KEY, scope TINYINT NOT NULL DEFAULT 2,
         title VARCHAR(255) NOT NULL, source VARCHAR(16) NOT NULL,
@@ -50,6 +73,19 @@ const TABLES = {
 };
 const parse = (value: any) =>
     typeof value === 'string' ? JSON.parse(value) : value;
+const TEXT_COLUMNS = new Set([
+    'code',
+    'name_cn',
+    'name_en',
+    'name_local',
+    'name_pinyin',
+    'name_jianpin',
+    'region_code',
+    'phone_code',
+    'utc',
+    'osm_id',
+    'search_text',
+]);
 function json(alias: string, columns: string[]) {
     return `JSON_OBJECT(${columns.map((c) => `'${c}',${alias}.\`${c}\``).join(',')})`;
 }
@@ -95,7 +131,11 @@ export async function record(
         const key = columns[0];
         const different = columns
             .slice(1)
-            .map((c) => `NOT(b.\`${c}\` <=> a.\`${c}\`)`)
+            .map((c) =>
+                TEXT_COLUMNS.has(c)
+                    ? `NOT(CAST(b.\`${c}\` AS BINARY) <=> CAST(a.\`${c}\` AS BINARY))`
+                    : `NOT(b.\`${c}\` <=> a.\`${c}\`)`,
+            )
             .join(' OR ');
         await db.execute(
             `INSERT INTO region_change_log(operation_id,release_version,source,reason,table_name,row_id,before_data,after_data)
@@ -118,16 +158,17 @@ export async function record(
     );
     return { operation_id: operation, changes: Number(count.n) };
 }
-export async function assertClean(db: PoolConnection) {
-    const [[pending]]: any = await db.query(
-        "SELECT (SELECT COUNT(*) FROM region_change_log WHERE release_version IS NULL)+(SELECT COUNT(*) FROM region_data_release WHERE status='draft') AS n",
+export async function assertClean(db: PoolConnection, scope = 2) {
+    const [[pending]]: any = await db.execute(
+        "SELECT (SELECT COUNT(*) FROM region_change_log WHERE release_version IS NULL AND ?=2)+(SELECT COUNT(*) FROM region_data_release WHERE status='draft' AND scope=?) AS n",
+        [scope, scope],
     );
     if (Number(pending.n))
         throw new Error('存在未归档修改或草稿版本，请先归档发布');
 }
 export async function nextVersion(db: PoolConnection, preferred = 0) {
     const [[max]]: any = await db.query(
-        'SELECT GREATEST(COALESCE((SELECT MAX(version) FROM region_data_release),0),COALESCE((SELECT version FROM data_version WHERE scope=2),0)) AS n',
+        'SELECT GREATEST(COALESCE((SELECT MAX(version) FROM region_data_release),0),COALESCE((SELECT MAX(version) FROM data_version),0)) AS n',
     );
     const today =
         Number(
@@ -153,10 +194,12 @@ export async function registerAuto(
     title: string,
     checksum: string,
     source = 'mca',
+    scope = 2,
 ) {
-    await assertClean(db);
-    const [[parent]]: any = await db.query(
-        'SELECT version,checksum FROM data_version WHERE scope=2',
+    await assertClean(db, scope);
+    const [[parent]]: any = await db.execute(
+        'SELECT version,checksum FROM data_version WHERE scope=?',
+        [scope],
     );
     // 同步任务版本已被预留；只需超过当前发布版本和已有历史版本。
     const [[used]]: any = await db.execute(
@@ -168,7 +211,7 @@ export async function registerAuto(
             ? preferred
             : await nextVersion(db);
     await db.execute(
-        "INSERT INTO region_data_release(version,title,source,status,parent_version,parent_checksum,checksum,applied_at) VALUES(?,?,?,'applied',?,?,?,CURRENT_TIMESTAMP)",
+        "INSERT INTO region_data_release(version,title,source,status,parent_version,parent_checksum,checksum,applied_at,scope) VALUES(?,?,?,'applied',?,?,?,CURRENT_TIMESTAMP,?)",
         [
             version,
             title,
@@ -176,6 +219,7 @@ export async function registerAuto(
             parent?.version ?? null,
             parent?.checksum ?? null,
             checksum,
+            scope,
         ],
     );
     return version;
@@ -185,10 +229,17 @@ export class DataHistoryService {
     constructor(private pool: Pool) {}
     async setup() {
         for (const sql of HISTORY_SCHEMA) await this.pool.query(sql);
+        await setupGlobalVersionSchema(this.pool);
     }
-    async releases() {
+    async releases(query: any = {}) {
+        if (query.timeline === 'true')
+            return globalVersionPage(this.pool, query);
         const [rows] = await this.pool.query(
-            'SELECT * FROM region_data_release ORDER BY version DESC LIMIT 100',
+            `SELECT r.*,CASE
+                WHEN r.status='applied' AND EXISTS(SELECT 1 FROM data_version v WHERE v.scope=r.scope AND v.version=r.version)
+                THEN (SELECT MAX(g.version) FROM region_global_version g WHERE g.status='applied')
+                ELSE (SELECT MAX(g.version) FROM region_global_version g WHERE g.release_version=r.version)
+             END AS global_version FROM region_data_release r ORDER BY r.version DESC LIMIT 100`,
         );
         return rows;
     }
@@ -214,6 +265,93 @@ export class DataHistoryService {
             limit > 1000
         )
             throw new Error('分页参数错误');
+        if (query.grouped === 'true') {
+            const condition = [...where, "table_name<>'region_search'"].join(
+                ' AND ',
+            );
+            const [groups]: any = await this.pool.execute(
+                `SELECT operation_id,row_id,MIN(id) AS first_id FROM region_change_log WHERE ${condition} GROUP BY operation_id,row_id HAVING first_id>? ORDER BY first_id LIMIT ${limit + 1}`,
+                [...params, after],
+            );
+            const chosen = groups.slice(0, limit),
+                records: any[] = [];
+            if (chosen.length) {
+                const [logs]: any = await this.pool.query(
+                    `SELECT * FROM region_change_log WHERE table_name<>'region_search' AND (${chosen.map(() => '(operation_id=? AND row_id=?)').join(' OR ')}) ORDER BY id`,
+                    chosen.flatMap((g: any) => [g.operation_id, g.row_id]),
+                );
+                const countryCode = (row: any): string | null =>
+                    row.source === 'overseas'
+                        ? /^([A-Z]{2}) 海外同步$/.exec(row.reason)?.[1] || null
+                        : row.source === 'mca'
+                          ? 'CN'
+                          : null;
+                const codes = [
+                    ...new Set(logs.map(countryCode).filter(Boolean)),
+                ];
+                const [countries]: any = codes.length
+                    ? await this.pool.query(
+                          'SELECT name_local AS code,name_cn,name_en FROM region WHERE level_type=210 AND name_local IN (?)',
+                          [codes],
+                      )
+                    : [[]];
+                const countriesByCode = new Map<string, any>(
+                    countries.map((country: any) => [country.code, country]),
+                );
+                for (const group of chosen) {
+                    const parts = logs.filter(
+                        (l: any) =>
+                            l.operation_id === group.operation_id &&
+                            Number(l.row_id) === Number(group.row_id),
+                    );
+                    const regionChanges = parts.filter(
+                        (part: any) => part.table_name === 'region',
+                    );
+                    const operationType = !regionChanges.length
+                        ? 'update'
+                        : parse(regionChanges[0].before_data) === null
+                          ? 'create'
+                          : parse(regionChanges.at(-1).after_data) === null
+                            ? 'delete'
+                            : 'update';
+                    const before = Object.assign(
+                            {},
+                            ...parts.map((p: any) => parse(p.before_data)),
+                        ),
+                        after = Object.assign(
+                            {},
+                            ...parts.map((p: any) => parse(p.after_data)),
+                        );
+                    const node =
+                        after.name_cn ||
+                        after.name_en ||
+                        after.name_local ||
+                        before.name_cn ||
+                        before.name_en ||
+                        before.name_local;
+                    const code = countryCode(parts[0]);
+                    records.push({
+                        ...parts[0],
+                        operation_type: operationType,
+                        country: code
+                            ? { code, ...countriesByCode.get(code) }
+                            : null,
+                        id: group.first_id,
+                        display_name: node || String(group.row_id),
+                        before_data: before,
+                        after_data: after,
+                    });
+                }
+            }
+            return {
+                records,
+                has_more: groups.length > limit,
+                next_after_id:
+                    groups.length > limit
+                        ? Number(chosen.at(-1).first_id)
+                        : null,
+            };
+        }
         where.push('id>?');
         params.push(after);
         const [rows]: any = await this.pool.execute(
@@ -226,7 +364,7 @@ export class DataHistoryService {
             next_after_id: rows.length > limit ? rows[limit - 1].id : null,
         };
     }
-    private async locked<T>(action: (db: PoolConnection) => Promise<T>) {
+    async locked<T>(action: (db: PoolConnection) => Promise<T>) {
         const db = await this.pool.getConnection();
         let lock = false;
         try {
@@ -237,7 +375,9 @@ export class DataHistoryService {
                 throw new Error('其他更新正在运行，请稍后重试');
             lock = true;
             await db.beginTransaction();
+            const before = await readVersionState(db);
             const result = await action(db);
+            await recordGlobalVersion(db, before);
             await db.commit();
             return result;
         } catch (e) {
@@ -331,7 +471,7 @@ export class DataHistoryService {
     }
     async publish(version: number) {
         positive(version);
-        return this.locked(async (db) => {
+        const result = await this.locked(async (db) => {
             const [[release]]: any = await db.execute(
                 'SELECT * FROM region_data_release WHERE version=?',
                 [version],
@@ -361,8 +501,11 @@ export class DataHistoryService {
                 [checksum, version],
             );
             await this.setCurrent(db, version, checksum);
+            await queueRelease(db, version);
             return { version, status: 'applied' };
         });
+        await flushExports(this.pool).catch(console.error);
+        return result;
     }
     private async readChanges(db: PoolConnection, version: number) {
         const [rows]: any = await db.execute(
@@ -382,59 +525,115 @@ export class DataHistoryService {
         }
         return [...merged.values()];
     }
-    private async checkImages(
+    async checkImages(
         db: PoolConnection,
         images: any[],
         side: 'before' | 'after',
     ) {
-        for (const item of images) {
-            const columns = TABLES[item.table as keyof typeof TABLES];
+        for (const table of new Set(images.map((i) => i.table))) {
+            const columns = TABLES[table as keyof typeof TABLES];
             if (!columns) throw new Error('修改记录表名错误');
-            const [rows]: any = await db.execute(
-                `SELECT ${json('t', columns)} AS image FROM ${item.table} t WHERE ${columns[0]}=?`,
-                [item.id],
-            );
-            const current = rows.length ? parse(rows[0].image) : null;
-            const canonical = (o: any): string =>
-                o === null
-                    ? 'null'
-                    : JSON.stringify(
-                          Object.fromEntries(
-                              Object.keys(o)
-                                  .sort()
-                                  .map((k) => [k, o[k]]),
-                          ),
-                      );
-            if (canonical(current) !== canonical(item[side]))
-                throw new Error(
-                    `数据已变化，不能覆盖: ${item.table}/${item.id}`,
+            const items = images.filter((i) => i.table === table);
+            for (let n = 0; n < items.length; n += 1000) {
+                const batch = items.slice(n, n + 1000);
+                const [rows]: any = await db.query(
+                    `SELECT ${json('t', columns)} AS image FROM ${table} t WHERE ${columns[0]} IN (?)`,
+                    [batch.map((i) => i.id)],
                 );
+                const current = new Map<number, any>(
+                    rows.map((r: any) => {
+                        const image = parse(r.image);
+                        return [Number(image[columns[0]]), image];
+                    }),
+                );
+                for (const item of batch) {
+                    const actual = current.get(Number(item.id)) || null;
+                    const expected = item[side];
+                    // MySQL JSON can round a DOUBLE by a few units in its last place.
+                    if (table === 'region_detail' && actual && expected) {
+                        for (const key of ['lat', 'lng']) {
+                            const a = actual[key],
+                                b = expected[key];
+                            if (
+                                typeof a === 'number' &&
+                                typeof b === 'number' &&
+                                Math.abs(a - b) <=
+                                    8 *
+                                        Number.EPSILON *
+                                        Math.max(1, Math.abs(a), Math.abs(b))
+                            )
+                                actual[key] = b;
+                        }
+                    }
+                    if (reviewHash(actual) !== reviewHash(expected))
+                        throw new Error(
+                            `数据已变化，不能覆盖: ${table}/${item.id}`,
+                        );
+                }
+            }
         }
     }
     private async setCurrent(
         db: PoolConnection,
         version: number | null,
         checksum: string | null,
+        scope = 2,
     ) {
         if (version === null)
-            await db.execute('DELETE FROM data_version WHERE scope=2');
+            await db.execute('DELETE FROM data_version WHERE scope=?', [scope]);
         else
             await db.execute(
-                'INSERT INTO data_version(scope,version,checksum) VALUES(2,?,?) ON DUPLICATE KEY UPDATE version=VALUES(version),checksum=VALUES(checksum)',
-                [version, checksum],
+                'INSERT INTO data_version(scope,version,checksum) VALUES(?,?,?) ON DUPLICATE KEY UPDATE version=VALUES(version),checksum=VALUES(checksum)',
+                [scope, version, checksum],
             );
+    }
+    async applyImages(
+        db: PoolConnection,
+        images: ReviewImage[],
+        side: 'before' | 'after',
+    ) {
+        // 先移除所有受影响行，支持同一次版本中的代码交换，随后按原ID恢复。
+        for (const table of ['region_search', 'region_detail', 'region']) {
+            const ids = images
+                .filter((i) => i.table === table)
+                .map((i) => i.id);
+            for (let i = 0; i < ids.length; i += 1000)
+                await db.query(
+                    `DELETE FROM ${table} WHERE ${TABLES[table as keyof typeof TABLES][0]} IN (?)`,
+                    [ids.slice(i, i + 1000)],
+                );
+        }
+        for (const table of Object.keys(TABLES))
+            for (const item of images.filter((i) => i.table === table)) {
+                const image = item[side];
+                if (image === null) continue;
+                const columns = TABLES[table as keyof typeof TABLES];
+                await db.execute(
+                    `INSERT INTO ${table} (${columns.map((c) => `\`${c}\``).join(',')}) VALUES(${columns.map(() => '?').join(',')})`,
+                    columns.map((c) => image[c]),
+                );
+            }
     }
     async replay(version: number, direction: 'rollback' | 'apply') {
         positive(version);
         return this.locked(async (db) => {
-            await assertClean(db);
             const [[release]]: any = await db.execute(
                 'SELECT * FROM region_data_release WHERE version=?',
                 [version],
             );
             if (!release) throw new Error('该版本没有修改历史，无法回退或重放');
-            const [[current]]: any = await db.query(
-                'SELECT version FROM data_version WHERE scope=2',
+            if (release.source === 'edition')
+                throw new Error('请在数据包中整体回退或重放');
+            await assertClean(db, Number(release.scope));
+            const [[pendingReview]]: any = await db.execute(
+                "SELECT COUNT(*) AS n FROM region_change_review WHERE status='ready' AND scope=?",
+                [release.scope],
+            );
+            if (Number(pendingReview.n))
+                throw new Error('存在待发布修改，请先发布或放弃，再回退版本');
+            const [[current]]: any = await db.execute(
+                'SELECT version FROM data_version WHERE scope=?',
+                [release.scope],
             );
             const rollback = direction === 'rollback';
             if (
@@ -447,27 +646,7 @@ export class DataHistoryService {
                 throw new Error('只能回退当前版本，或从对应父版本重新应用');
             const images = await this.readChanges(db, version);
             await this.checkImages(db, images, rollback ? 'after' : 'before');
-            // 先移除所有受影响行，支持同一次版本中的代码交换，随后按原ID恢复。
-            for (const table of ['region_search', 'region_detail', 'region']) {
-                const ids = images
-                    .filter((i) => i.table === table)
-                    .map((i) => i.id);
-                for (let i = 0; i < ids.length; i += 1000)
-                    await db.query(
-                        `DELETE FROM ${table} WHERE ${TABLES[table as keyof typeof TABLES][0]} IN (?)`,
-                        [ids.slice(i, i + 1000)],
-                    );
-            }
-            for (const table of Object.keys(TABLES))
-                for (const item of images.filter((i) => i.table === table)) {
-                    const image = item[rollback ? 'before' : 'after'];
-                    if (image === null) continue;
-                    const columns = TABLES[table as keyof typeof TABLES];
-                    await db.execute(
-                        `INSERT INTO ${table} (${columns.map((c) => `\`${c}\``).join(',')}) VALUES(${columns.map(() => '?').join(',')})`,
-                        columns.map((c) => image[c]),
-                    );
-                }
+            await this.applyImages(db, images, rollback ? 'before' : 'after');
             const [[orphans]]: any = await db.query(
                 'SELECT COUNT(*) AS n FROM region r LEFT JOIN region p ON p.id=r.parent_id WHERE r.parent_id IS NOT NULL AND p.id IS NULL',
             );
@@ -476,6 +655,7 @@ export class DataHistoryService {
                 db,
                 rollback ? release.parent_version : version,
                 rollback ? release.parent_checksum : release.checksum,
+                Number(release.scope),
             );
             await db.execute(
                 `UPDATE region_data_release SET status=?,${rollback ? 'rolled_back_at' : 'applied_at'}=CURRENT_TIMESTAMP WHERE version=?`,
@@ -483,6 +663,246 @@ export class DataHistoryService {
             );
             return { version, status: rollback ? 'rolled_back' : 'applied' };
         });
+    }
+    async reviewNode(id: number) {
+        positive(id);
+        const [rows]: any = await this.pool.execute(
+            "SELECT i.*,r.fingerprint FROM region_review_item i JOIN region_change_review r ON r.id=i.review_id WHERE r.source='manual' AND r.status='ready' AND i.row_id=? AND i.table_name<>'region_search' ORDER BY i.table_name",
+            [id],
+        );
+        const fields: any = {};
+        for (const row of rows) {
+            if (row.table_name === 'region' && row.after_data === null)
+                throw new Error(
+                    '该地区已在待发布删除列表，请先放弃该批修改再编辑',
+                );
+            Object.assign(fields, parseReview(row.after_data));
+        }
+        const [ancestry]: any = await this.pool.execute(
+            'WITH RECURSIVE tree AS (SELECT id,parent_id,name_cn,level_type FROM region WHERE id=? UNION ALL SELECT r.id,r.parent_id,r.name_cn,r.level_type FROM region r JOIN tree t ON r.id=t.parent_id) SELECT * FROM tree',
+            [id],
+        );
+        if (!ancestry.length) throw new Error('节点不存在');
+        const scope =
+            ancestry[0].level_type < 300
+                ? 1
+                : ancestry.some(
+                        (r: any) => r.name_cn === '中国' && r.level_type < 300,
+                    )
+                  ? 2
+                  : 3;
+        const [[review]]: any = await this.pool.execute(
+            "SELECT fingerprint FROM region_change_review WHERE id=? AND status='ready'",
+            [`manual:${scope}`],
+        );
+        return { fields, pending_fingerprint: review?.fingerprint || null };
+    }
+    async legacyStatus() {
+        const [[row]]: any = await this.pool.query(
+            "SELECT (SELECT COUNT(*) FROM region_change_log WHERE release_version IS NULL) AS unassigned,(SELECT COUNT(*) FROM region_data_release WHERE status='draft') AS drafts",
+        );
+        return row;
+    }
+    async archiveLegacy() {
+        const [rows]: any = await this.pool.query(
+            'SELECT DISTINCT operation_id FROM region_change_log WHERE release_version IS NULL',
+        );
+        const [[draft]]: any = await this.pool.query(
+            "SELECT version FROM region_data_release WHERE status='draft' ORDER BY version LIMIT 1",
+        );
+        if (!draft && !rows.length) return { status: 'completed' };
+        const release = draft || (await this.create('历史已生效修改归档'));
+        for (let n = 0; n < rows.length; n += 100)
+            await this.attach(
+                release.version,
+                rows.slice(n, n + 100).map((r: any) => r.operation_id),
+            );
+        return this.publish(release.version);
+    }
+    async reviews() {
+        const [rows]: any = await this.pool.query(
+            "SELECT * FROM region_change_review WHERE status='ready' ORDER BY updated_at DESC",
+        );
+        return rows.map((r: any) => ({
+            ...r,
+            summary: parseReview(r.summary),
+        }));
+    }
+    async review(query: any) {
+        if (typeof query.id !== 'string' || query.id.length > 96)
+            throw new Error('待发布批次错误');
+        const [[review]]: any = await this.pool.execute(
+            'SELECT * FROM region_change_review WHERE id=?',
+            [query.id],
+        );
+        if (!review) throw new Error('待发布批次不存在');
+        const page = Number(query.page || 1),
+            limit = 50;
+        if (!Number.isSafeInteger(page) || page < 1)
+            throw new Error('分页参数错误');
+        const [[count]]: any = await this.pool.execute(
+            "SELECT COUNT(DISTINCT row_id) AS n FROM region_review_item WHERE review_id=? AND table_name<>'region_search'",
+            [query.id],
+        );
+        const [ids]: any = await this.pool.query(
+            "SELECT DISTINCT row_id FROM region_review_item WHERE review_id=? AND table_name<>'region_search' ORDER BY row_id LIMIT ? OFFSET ?",
+            [query.id, limit, (page - 1) * limit],
+        );
+        const [items]: any = ids.length
+            ? await this.pool.query(
+                  "SELECT i.*,r.name_cn,r.name_en,r.name_local,r.code FROM region_review_item i LEFT JOIN region r ON r.id=i.row_id WHERE i.review_id=? AND i.table_name<>'region_search' AND i.row_id IN (?) ORDER BY i.row_id,i.table_name",
+                  [query.id, ids.map((r: any) => r.row_id)],
+              )
+            : [[]];
+        const groups = new Map<number, any>();
+        for (const row of items) {
+            const item = groups.get(row.row_id) || {
+                id: row.row_id,
+                name: row.name_cn || row.name_en || row.name_local || row.code,
+                before: {},
+                after: {},
+            };
+            const before = parseReview(row.before_data),
+                after = parseReview(row.after_data);
+            Object.assign(item.before, before);
+            Object.assign(item.after, after);
+            if (row.table_name === 'region') {
+                item.created = !before;
+                item.deleted = !after;
+                item.name ||=
+                    (after || before)?.name_cn ||
+                    (after || before)?.name_en ||
+                    (after || before)?.name_local;
+            }
+            groups.set(row.row_id, item);
+        }
+        const descriptions = await regionDescriptions(
+            this.pool,
+            [...groups.values()].flatMap((r: any) => [
+                Number(r.id),
+                Number(r.before.parent_id),
+                Number(r.after.parent_id),
+            ]),
+        );
+        for (const r of groups.values()) {
+            r.path = descriptions[r.id]?.path;
+            for (const side of ['before', 'after']) {
+                const parentId = r[side].parent_id;
+                if (parentId && descriptions[parentId])
+                    r[side].parent_id = descriptions[parentId].path;
+                else if (parentId && side === 'after') {
+                    const [[parent]]: any = await this.pool.execute(
+                        "SELECT after_data FROM region_review_item WHERE review_id=? AND table_name='region' AND row_id=?",
+                        [query.id, parentId],
+                    );
+                    const node = parseReview(parent?.after_data);
+                    if (node)
+                        r[side].parent_id =
+                            `${node.name_cn || node.name_en || node.name_local || node.code} (#${parentId})`;
+                }
+            }
+        }
+        return {
+            ...review,
+            summary: parseReview(review.summary),
+            records: [...groups.values()],
+            page,
+            total: Number(count.n),
+            pages: Math.max(1, Math.ceil(Number(count.n) / limit)),
+        };
+    }
+    async discardReview(id: string, fingerprint: string) {
+        return this.locked(async (db) => {
+            const [[r]]: any = await db.execute(
+                "SELECT * FROM region_change_review WHERE id=? AND source='manual' AND status='ready'",
+                [id],
+            );
+            if (!r || r.fingerprint !== fingerprint)
+                throw new Error('待发布修改已变化，请刷新');
+            await db.execute(
+                "UPDATE region_change_review SET status='discarded' WHERE id=?",
+                [id],
+            );
+            return { discarded: true };
+        });
+    }
+    async publishReview(id: string, fingerprint: string) {
+        const result = await this.locked(async (db) => {
+            const [[r]]: any = await db.execute(
+                "SELECT * FROM region_change_review WHERE id=? AND source='manual'",
+                [id],
+            );
+            if (!r || r.fingerprint !== fingerprint)
+                throw new Error('待发布修改已变化，请重新预览');
+            if (r.status === 'completed')
+                return { version: r.release_version, status: 'completed' };
+            if (r.status !== 'ready') throw new Error('修改已撤销');
+            const images = await reviewImages(db, id);
+            await this.checkImages(db, images, 'before');
+            const guards = parseReview(r.summary).guards || [];
+            for (const guard of guards) {
+                const [[current]]: any = await db.execute(
+                    'SELECT id,parent_id,name_cn,level_type FROM region WHERE id=?',
+                    [guard.id],
+                );
+                if (reviewHash(current || null) !== reviewHash(guard))
+                    throw new Error('区划归属或名称已变化，请重新核对修改');
+            }
+            await assertClean(db, Number(r.scope));
+            if (!images.length) {
+                await completeReview(db, id, null);
+                return { version: null, status: 'completed' };
+            }
+            await this.applyImages(db, images, 'after');
+            const affected = [...new Set(images.map((i) => i.id))];
+            for (let n = 0; n < affected.length; n += 1000) {
+                const ids = affected.slice(n, n + 1000);
+                const [[invalid]]: any = await db.query(
+                    'SELECT COUNT(*) AS n FROM region r LEFT JOIN region p ON p.id=r.parent_id WHERE (r.id IN (?) OR r.parent_id IN (?)) AND r.parent_id IS NOT NULL AND (p.id IS NULL OR r.depth<>p.depth+1)',
+                    [ids, ids],
+                );
+                if (Number(invalid.n))
+                    throw new Error('父级或后代已变化，请重新核对修改');
+            }
+            const checksum = reviewHash(images);
+            const version = await registerAuto(
+                db,
+                await nextVersion(db),
+                r.title,
+                checksum,
+                'manual',
+                Number(r.scope),
+            );
+            const operation = randomUUID();
+            for (let n = 0; n < images.length; n += 500)
+                await db.query(
+                    'INSERT INTO region_change_log(operation_id,release_version,source,reason,table_name,row_id,before_data,after_data) VALUES ?',
+                    [
+                        images
+                            .slice(n, n + 500)
+                            .map((i) => [
+                                operation,
+                                version,
+                                'manual',
+                                parseReview(r.summary).reason || r.title,
+                                i.table,
+                                i.id,
+                                i.before === null
+                                    ? null
+                                    : JSON.stringify(i.before),
+                                i.after === null
+                                    ? null
+                                    : JSON.stringify(i.after),
+                            ]),
+                    ],
+                );
+            await this.setCurrent(db, version, checksum, Number(r.scope));
+            await completeReview(db, id, version);
+            await queueRelease(db, version);
+            return { version, status: 'completed' };
+        });
+        await flushExports(this.pool).catch(console.error);
+        return result;
     }
     async edit(input: any) {
         if (
@@ -515,15 +935,18 @@ export class DataHistoryService {
             } else if (key === 'code') {
                 if (
                     typeof value !== 'string' ||
-                    !/^\d{6}(\d{3}){0,2}$/.test(value)
+                    !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,31}$/.test(value)
                 )
-                    throw new Error('代码必须为6、9或12位数字');
+                    throw new Error('代码须为1至32位字母、数字或 . _ : -');
             } else if (key === 'parent_id') positive(value);
             else if (key === 'level_type') {
                 if (
                     !Number.isInteger(value) ||
-                    Number(value) < 300 ||
-                    Number(value) > 899
+                    ![
+                        110, 210, 310, 320, 410, 420, 510, 520, 530, 540, 610,
+                        620, 630, 640, 650, 660, 670, 710, 720, 730, 740, 750,
+                        760, 770, 780, 790, 810, 820,
+                    ].includes(Number(value))
                 )
                     throw new Error('level_type错误');
             } else throw new Error(`不允许修改字段: ${key}`);
@@ -567,6 +990,46 @@ export class DataHistoryService {
             }
         }
         return this.locked(async (db) => {
+            const target =
+                input.action === 'create'
+                    ? positive(fields.parent_id)
+                    : positive(input.id);
+            const [ancestry]: any = await db.execute(
+                'WITH RECURSIVE tree AS (SELECT id,parent_id,name_cn,level_type FROM region WHERE id=? UNION ALL SELECT r.id,r.parent_id,r.name_cn,r.level_type FROM region r JOIN tree t ON r.id=t.parent_id) SELECT * FROM tree',
+                [target],
+            );
+            if (!ancestry.length) throw new Error('节点不存在');
+            const scope =
+                input.action !== 'create' && ancestry[0].level_type < 300
+                    ? 1
+                    : ancestry.some(
+                            (r: any) =>
+                                r.name_cn === '中国' && r.level_type < 300,
+                        )
+                      ? 2
+                      : 3;
+            const reviewId = `manual:${scope}`;
+            const [[pending]]: any = await db.execute(
+                "SELECT * FROM region_change_review WHERE id=? AND status='ready'",
+                [reviewId],
+            );
+            if (
+                Object.hasOwn(input, 'draft_fingerprint') &&
+                (input.draft_fingerprint ?? null) !==
+                    (pending?.fingerprint ?? null)
+            )
+                throw new Error('待发布修改已被其他操作更新，请重新打开编辑');
+            const previous = pending ? await reviewImages(db, reviewId) : [];
+            const guards = new Map<number, any>(
+                (pending ? parseReview(pending.summary).guards || [] : []).map(
+                    (r: any) => [Number(r.id), r],
+                ),
+            );
+            for (const r of ancestry)
+                if (!guards.has(Number(r.id))) guards.set(Number(r.id), r);
+            await this.checkImages(db, previous, 'before');
+            await db.query('SAVEPOINT manual_preview');
+            await this.applyImages(db, previous, 'after');
             let id: number = input.action === 'create' ? 0 : positive(input.id);
             let old: any = null;
             if (id) {
@@ -575,11 +1038,14 @@ export class DataHistoryService {
                     [id],
                 );
                 old = r;
-                if (!old || old.level_type < 300)
-                    throw new Error('节点不存在或不允许修改国家节点');
+                if (!old) throw new Error('节点不存在');
             }
+            const nodeOnly =
+                input.action === 'update' &&
+                !Object.hasOwn(fields, 'parent_id');
+            const updating = input.action === 'update';
             const parentId = fields.parent_id ?? old?.parent_id;
-            positive(parentId);
+            if (parentId != null || !updating) positive(parentId);
             let ancestor = parentId,
                 domestic = false;
             for (let i = 0; i < 20 && ancestor; i++) {
@@ -595,10 +1061,10 @@ export class DataHistoryService {
                 }
                 ancestor = p.parent_id;
             }
-            if (!domestic)
+            if (!updating && !domestic)
                 throw new Error('当前修改入口仅支持中国区划(scope=2)');
-            // 调整父级时还须确认原节点也属于中国，防止把海外数据混入国内日志。
-            if (old) {
+            // 调整父级时还须确认原节点也属于中国，防止把海外数据混入中国日志。
+            if (old && !updating) {
                 let a = old.parent_id,
                     found = false;
                 for (let i = 0; i < 20 && a; i++) {
@@ -618,7 +1084,9 @@ export class DataHistoryService {
             let descendants: any[] = [];
             if (id) {
                 const [rows]: any = await db.execute(
-                    'WITH RECURSIVE tree AS (SELECT id,parent_id FROM region WHERE id=? UNION ALL SELECT r.id,r.parent_id FROM region r JOIN tree ON r.parent_id=tree.id) SELECT * FROM tree',
+                    nodeOnly
+                        ? 'SELECT id,parent_id FROM region WHERE id=?'
+                        : 'WITH RECURSIVE tree AS (SELECT id,parent_id FROM region WHERE id=? UNION ALL SELECT r.id,r.parent_id FROM region r JOIN tree ON r.parent_id=tree.id) SELECT * FROM tree',
                     [id],
                 );
                 descendants = rows;
@@ -631,7 +1099,7 @@ export class DataHistoryService {
                 throw new Error('存在子节点，删除整个子树需显式 cascade=true');
             const ids = [
                 ...new Set<number>([
-                    parentId,
+                    ...(parentId ? [parentId] : []),
                     ...(old?.parent_id ? [old.parent_id] : []),
                     ...descendants.map((r) => r.id),
                 ]),
@@ -709,16 +1177,34 @@ export class DataHistoryService {
             await db.query(
                 "INSERT INTO region_search(region_id,parent_id,search_text) SELECT r.id,r.parent_id,CONCAT_WS(' ',r.name_cn,r.name_en,r.name_local,r.name_pinyin,r.name_jianpin,r.code) FROM region r JOIN audit_scope s ON s.id=r.id ON DUPLICATE KEY UPDATE parent_id=VALUES(parent_id),search_text=VALUES(search_text)",
             );
-            return {
-                id,
-                ...(await record(
-                    db,
-                    'manual',
-                    input.reason.trim(),
-                    null,
-                    true,
-                )),
-            };
+            const recorded = await record(
+                db,
+                'manual',
+                input.reason.trim(),
+                null,
+                true,
+            );
+            const images = mergeReviewImages(
+                previous,
+                await operationImages(db, recorded.operation_id),
+            );
+            await db.query('ROLLBACK TO SAVEPOINT manual_preview');
+            const review = await saveReview(
+                db,
+                {
+                    id: reviewId,
+                    source: 'manual',
+                    scope,
+                    title: '手动修改',
+                    fingerprint: reviewHash([images, input.reason]),
+                    summary: {
+                        reason: input.reason.trim(),
+                        guards: [...guards.values()],
+                    },
+                },
+                images,
+            );
+            return { id, changes: images.length, review, pending: true };
         });
     }
 }

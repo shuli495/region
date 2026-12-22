@@ -1,3 +1,4 @@
+import { defaultRegionLogo, validateLogo } from './RegionLogos';
 import Mysql from '../../config/db/Mysql';
 import { QueryParamInterface, SearchParamInterface } from '../common/Interface';
 
@@ -50,9 +51,11 @@ class RegionService {
             'has_children',
             'name_cn',
             'name_en',
+            'name_local',
         ]);
         let needsDetail = false;
         for (const column of requestedColumns) {
+            if (column === 'logo' || column === 'logo_custom') continue;
             if (!coreColumns.has(column) && !detailColumns.has(column)) {
                 this.fail('返回字段错误');
             }
@@ -75,10 +78,24 @@ class RegionService {
                 : (whereValues.push(parentId), 'r.parent_id = ?');
         whereValues.push(afterId);
 
-        const sql = `SELECT ${selectedSql} FROM region r ${join} WHERE ${parentWhere} AND r.id > ? ORDER BY r.id LIMIT ${pageSize + 1}`;
+        const sql = `SELECT ${selectedSql}, l.logo AS logo_custom FROM region r LEFT JOIN region_logo l ON l.code=r.code ${join} WHERE ${parentWhere} AND r.id > ? ORDER BY r.id LIMIT ${pageSize + 1}`;
         const [rows]: any[] = await Mysql.client.execute(sql, whereValues);
 
+        for (const row of rows) row.logo = row.logo_custom || defaultRegionLogo(row);
         return this._page(rows, pageSize, 'id');
+    }
+
+    async setLogo(input: any) {
+        const id = this._optionalPositiveInteger(input.id);
+        if (!id) this.fail('ID参数错误');
+        const logo = validateLogo(input.logo);
+        const [[row]]: any = await Mysql.client.execute('SELECT code FROM region WHERE id=?', [id]);
+        if (!row) this.fail('节点不存在');
+        if (logo === null)
+            await Mysql.client.execute('DELETE FROM region_logo WHERE code=?', [row.code]);
+        else
+            await Mysql.client.execute('INSERT INTO region_logo(code,logo) VALUES(?,?) ON DUPLICATE KEY UPDATE logo=VALUES(logo)', [row.code, logo]);
+        return { id, logo_custom: logo };
     }
 
     async search(queryParam: SearchParamInterface) {

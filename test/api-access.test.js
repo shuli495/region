@@ -26,14 +26,15 @@ test('API key management validates names, IDs, status and expiry before SQL', as
 
 test(
     'MySQL: key lifecycle, public API authorization and exact concurrent usage aggregation',
-    { skip: !process.env.MCA_TEST_SOCKET },
+    { skip: !(process.env.MCA_TEST_SOCKET || process.env.MCA_TEST_PORT) },
     async () => {
         const mysql = require('mysql2/promise');
         const Mysql = require('../dist/config/db/Mysql').default;
         const runtime = require('../dist/app/service/Runtime');
         const { handle } = require('../dist/app/service/Http');
         const options = {
-            socketPath: process.env.MCA_TEST_SOCKET,
+            socketPath: process.env.MCA_TEST_PORT ? undefined : process.env.MCA_TEST_SOCKET,
+            ...(process.env.MCA_TEST_PORT ? {host:'127.0.0.1',port:Number(process.env.MCA_TEST_PORT)} : {}),
             user: 'root',
             supportBigNumbers: true,
             bigNumberStrings: true,

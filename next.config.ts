@@ -1,7 +1,18 @@
 import type { NextConfig } from 'next';
 const config: NextConfig = {
     output: process.env.REGION_STANDALONE === 'true' ? 'standalone' : undefined,
-    outputFileTracingIncludes: { '/version/**': ['./data/patches/*.json'] },
+    outputFileTracingExcludes: {
+        '/*': ['./tmp/**/*', './.venv/**/*', './.env*'],
+    },
+    outputFileTracingIncludes: {
+        '/version/**': [
+            './data/full/**/*',
+            './data/patches/*.jsonl.gz',
+            './data/schema/region.sql',
+            './config/overseas/*.json',
+            './scripts/overseas*.py',
+        ],
+    },
     async headers() {
         return [
             {

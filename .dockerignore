@@ -2,10 +2,12 @@
 .gitignore
 .DS_Store
 node_modules
+.venv
 tmp
 .env
 .env.*
-!.env.example
+!.env.local.example
 .next
-.env*
-.git
+dist
+*.tsbuildinfo
+**/__pycache__

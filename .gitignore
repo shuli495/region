@@ -6,8 +6,11 @@ tmp
 # Local secrets
 .env
 .env.*
-!.env.example
+!.env.local.example
 .next/
 *.tsbuildinfo
 next-env.d.ts
+.venv/
+__pycache__/
+config/overseas/rules.json
 .playwright-cli/

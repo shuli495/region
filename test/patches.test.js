@@ -61,14 +61,16 @@ test('patch catalog sorts by version, rejects duplicates and invalid fields, and
 async function fixture(run) {
     const mysql = require('mysql2/promise');
     const admin = await mysql.createConnection({
-        socketPath: process.env.MCA_TEST_SOCKET,
+        socketPath: process.env.MCA_TEST_PORT ? undefined : process.env.MCA_TEST_SOCKET,
+            ...(process.env.MCA_TEST_PORT ? {host:'127.0.0.1',port:Number(process.env.MCA_TEST_PORT)} : {}),
         user: 'root',
     });
     const database = `patch_test_${process.pid}_${Date.now()}`;
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'region-patch-db-'));
     await admin.query(`CREATE DATABASE ${database}`);
     const pool = mysql.createPool({
-        socketPath: process.env.MCA_TEST_SOCKET,
+        socketPath: process.env.MCA_TEST_PORT ? undefined : process.env.MCA_TEST_SOCKET,
+            ...(process.env.MCA_TEST_PORT ? {host:'127.0.0.1',port:Number(process.env.MCA_TEST_PORT)} : {}),
         user: 'root',
         database,
         connectionLimit: 3,
@@ -110,7 +112,7 @@ const snapshot = async (pool) => {
 
 test(
     'MySQL packages: sequential updates, locking, stale preview, receipts, rollback/replay and legacy history',
-    { skip: !process.env.MCA_TEST_SOCKET },
+    { skip: !(process.env.MCA_TEST_SOCKET || process.env.MCA_TEST_PORT) },
     async () =>
         fixture(async ({ pool, dir, service, history }) => {
             await seed(pool);
@@ -215,7 +217,7 @@ test(
 
 test(
     'MySQL packages: failure rolls back every patch, receipt and version in the batch',
-    { skip: !process.env.MCA_TEST_SOCKET },
+    { skip: !(process.env.MCA_TEST_SOCKET || process.env.MCA_TEST_PORT) },
     async () =>
         fixture(async ({ pool, dir, service }) => {
             await seed(pool);
@@ -251,7 +253,7 @@ test(
 
 test(
     'MySQL initialization applies all patches and rolls back imported rows if a patch fails',
-    { skip: !process.env.MCA_TEST_SOCKET },
+    { skip: !(process.env.MCA_TEST_SOCKET || process.env.MCA_TEST_PORT) },
     async () =>
         fixture(async ({ pool, dir, service }) => {
             const input = path.join(dir, 'base');
@@ -310,7 +312,7 @@ test(
 
 test(
     'MySQL packages: skip equal/older versions and recheck local version before applying',
-    { skip: !process.env.MCA_TEST_SOCKET },
+    { skip: !(process.env.MCA_TEST_SOCKET || process.env.MCA_TEST_PORT) },
     async () =>
         fixture(async ({ pool, dir, service }) => {
             await seed(pool);

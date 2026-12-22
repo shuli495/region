@@ -5,13 +5,167 @@ const {
     DataHistoryService,
 } = require('../dist/app/service/DataHistoryService');
 
+test('grouped history labels region creation, deletion and modification without misclassifying detail changes', async () => {
+    const node = { id: 7, name_cn: '地区' };
+    const cases = [
+        {
+            type: 'create',
+            parts: [
+                ['region', null, node],
+                ['region_detail', null, { lat: 1 }],
+            ],
+        },
+        {
+            type: 'delete',
+            parts: [
+                ['region', node, null],
+                ['region_detail', { lat: 1 }, null],
+            ],
+        },
+        {
+            type: 'update',
+            parts: [['region', node, { ...node, name_cn: '新名称' }]],
+        },
+        { type: 'update', parts: [['region_detail', null, { lat: 1 }]] },
+        { type: 'update', parts: [['region_detail', { lat: 1 }, null]] },
+        { type: 'create', parts: [['region', 'null', JSON.stringify(node)]] },
+        {
+            type: 'update',
+            parts: [
+                ['region', node, null],
+                ['region', null, { ...node, name_cn: '替换后' }],
+            ],
+        },
+    ];
+    for (const { type, parts } of cases) {
+        const service = new DataHistoryService({
+            async execute() {
+                return [[{ operation_id: 'edit', row_id: 7, first_id: 1 }]];
+            },
+            async query(sql) {
+                assert.match(sql, /FROM region_change_log/);
+                return [
+                    parts.map(
+                        ([table_name, before_data, after_data], index) => ({
+                            id: index + 1,
+                            operation_id: 'edit',
+                            row_id: 7,
+                            table_name,
+                            source: 'manual',
+                            reason: '核对数据',
+                            before_data,
+                            after_data,
+                        }),
+                    ),
+                ];
+            },
+        });
+        const { records } = await service.changes({ grouped: 'true' });
+        assert.equal(records.length, 1);
+        assert.equal(records[0].operation_type, type, JSON.stringify(parts));
+    }
+});
+
+test('grouped history resolves multilingual countries in one query, including deleted regions', async () => {
+    const logs = [
+        {
+            id: 1,
+            operation_id: 'lu-sync',
+            row_id: 814812,
+            table_name: 'region',
+            source: 'overseas',
+            reason: 'LU 海外同步',
+            before_data: { id: 814812, name_en: 'Wahl' },
+            after_data: null,
+        },
+        {
+            id: 2,
+            operation_id: 'lu-edit',
+            row_id: 814813,
+            table_name: 'region',
+            source: 'overseas',
+            reason: 'LU 海外同步',
+            before_data: { name_en: 'Before' },
+            after_data: { name_en: 'After' },
+        },
+        {
+            id: 3,
+            operation_id: 'manual',
+            row_id: 3,
+            table_name: 'region',
+            source: 'manual',
+            reason: 'LU 海外同步',
+            before_data: { name_cn: '原名' },
+            after_data: { name_cn: '新名' },
+        },
+        {
+            id: 4,
+            operation_id: 'china',
+            row_id: 4,
+            table_name: 'region',
+            source: 'mca',
+            reason: '国内同步任务',
+            before_data: { name_cn: '省' },
+            after_data: { name_cn: '新省名' },
+        },
+    ];
+    let countryReads = 0;
+    const service = new DataHistoryService({
+        async execute(sql) {
+            assert.match(sql, /GROUP BY operation_id,row_id/);
+            return [
+                logs.map((r) => ({
+                    operation_id: r.operation_id,
+                    row_id: r.row_id,
+                    first_id: r.id,
+                })),
+            ];
+        },
+        async query(sql, params) {
+            if (sql.includes('FROM region_change_log')) return [logs];
+            assert.match(
+                sql,
+                /FROM region WHERE level_type=210 AND name_local IN/,
+            );
+            assert.deepEqual(params, [['LU', 'CN']]);
+            countryReads++;
+            return [
+                [
+                    { code: 'LU', name_cn: '卢森堡', name_en: 'Luxembourg' },
+                    { code: 'CN', name_cn: '中国', name_en: 'China' },
+                ],
+            ];
+        },
+    });
+    const page = await service.changes({ grouped: 'true' });
+    assert.equal(countryReads, 1);
+    assert.equal(page.records[0].display_name, 'Wahl');
+    assert.deepEqual(page.records[0].country, {
+        code: 'LU',
+        name_cn: '卢森堡',
+        name_en: 'Luxembourg',
+    });
+    assert.deepEqual(page.records[1].country, page.records[0].country);
+    assert.equal(
+        page.records[2].country,
+        null,
+        'manual reasons must not be misread as a country code',
+    );
+    assert.equal(page.records[3].country.name_en, 'China');
+});
+
 test(
     'MySQL history: manual edits, association, publish, rollback and replay restore all three tables',
-    { skip: !process.env.MCA_TEST_SOCKET },
+    { skip: !(process.env.MCA_TEST_SOCKET || process.env.MCA_TEST_PORT) },
     async () => {
         const mysql = require('mysql2/promise');
         const options = {
-            socketPath: process.env.MCA_TEST_SOCKET,
+            socketPath: process.env.MCA_TEST_PORT
+                ? undefined
+                : process.env.MCA_TEST_SOCKET,
+            ...(process.env.MCA_TEST_PORT
+                ? { host: '127.0.0.1', port: Number(process.env.MCA_TEST_PORT) }
+                : {}),
             user: 'root',
         };
         const admin = await mysql.createConnection(options);
@@ -85,6 +239,15 @@ test(
                 },
                 reason: '新增',
             });
+            assert.deepEqual(
+                await snapshot(),
+                baseline,
+                'pending edits leave live data unchanged',
+            );
+            const draft = await service.publishReview(
+                second.review.id,
+                second.review.fingerprint,
+            );
             const [[village]] = await pool.query(
                 'SELECT depth FROM region WHERE id=5',
             );
@@ -94,24 +257,6 @@ test(
             );
             assert.deepEqual(details, { lat: 20, lng: 121 });
             const after = await snapshot();
-            const draft = await service.create('人工修订', [
-                first.operation_id,
-            ]);
-            await assert.rejects(service.publish(draft.version), /未关联/);
-            await assert.rejects(
-                service.attach(draft.version, [
-                    second.operation_id,
-                    '00000000-0000-0000-0000-000000000000',
-                ]),
-                /不存在/,
-            );
-            assert.ok(
-                (await service.changes({ unassigned: 'true' })).records.some(
-                    (r) => r.operation_id === second.operation_id,
-                ),
-            );
-            await service.attach(draft.version, [second.operation_id]);
-            await service.publish(draft.version);
             const count = (
                 await service.changes({ version: draft.version, limit: 1000 })
             ).records.length;
@@ -144,10 +289,10 @@ test(
                 cascade: true,
                 reason: '已确认删除子树',
             });
-            const deletion = await service.create('删除版本', [
-                removed.operation_id,
-            ]);
-            await service.publish(deletion.version);
+            const deletion = await service.publishReview(
+                removed.review.id,
+                removed.review.fingerprint,
+            );
             await assert.rejects(
                 service.replay(draft.version, 'rollback'),
                 /当前版本/,
@@ -168,7 +313,7 @@ test(
             });
             await assert.rejects(
                 service.replay(draft.version, 'rollback'),
-                /未归档/,
+                /待发布/,
             );
         } finally {
             await pool.end();

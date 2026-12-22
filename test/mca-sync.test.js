@@ -6,6 +6,7 @@ const {
     snapshotRows,
     branchCodes,
     McaSyncService,
+    requestTree,
 } = require('../dist/app/service/McaSyncService');
 const codes =
     '11 12 13 14 15 21 22 23 31 32 33 34 35 36 37 41 42 43 44 45 46 50 51 52 53 54 61 62 63 64 65'.split(
@@ -88,22 +89,50 @@ test('snapshot validates coverage, normalized codes and missing branches', () =>
     );
 });
 
+test('official duplicate leaf names are retained as an ambiguity; conflicting parent or type still fails', () => {
+    const branch = structuredClone(trees.get('110100000000'));
+    const county = branch.children[0],
+        town = county.children[0];
+    county.children.push({ ...town, name: '旧名称' });
+    validateTree({ status: 200, data: branch }, branch.code);
+    const rows = snapshotRows(root, new Map([...trees, [branch.code, branch]]));
+    assert.deepEqual(rows.find((r) => r.code === '110101100').source_names, [
+        '旧名称',
+        '镇',
+    ]);
+    county.children.push({ ...town, type: '乡' });
+    assert.throws(
+        () => validateTree({ status: 200, data: branch }, branch.code),
+        /结构异常/,
+    );
+});
+
 test(
     'MySQL: resumes saved branches, rolls back conflicts, preserves IDs and commits version atomically',
-    { skip: !process.env.MCA_TEST_SOCKET },
+    { skip: !(process.env.MCA_TEST_SOCKET || process.env.MCA_TEST_PORT) },
     async () => {
         const mysql = require('mysql2/promise');
         const fs = require('node:fs');
         const database = `mca_sync_test_${process.pid}_${Date.now()}`;
         const admin = await mysql.createConnection({
-            socketPath: process.env.MCA_TEST_SOCKET,
+            socketPath: process.env.MCA_TEST_PORT
+                ? undefined
+                : process.env.MCA_TEST_SOCKET,
+            ...(process.env.MCA_TEST_PORT
+                ? { host: '127.0.0.1', port: Number(process.env.MCA_TEST_PORT) }
+                : {}),
             user: 'root',
         });
         await admin.query(`CREATE DATABASE ${database}`);
         const pool = mysql.createPool({
             supportBigNumbers: true,
             bigNumberStrings: true,
-            socketPath: process.env.MCA_TEST_SOCKET,
+            socketPath: process.env.MCA_TEST_PORT
+                ? undefined
+                : process.env.MCA_TEST_SOCKET,
+            ...(process.env.MCA_TEST_PORT
+                ? { host: '127.0.0.1', port: Number(process.env.MCA_TEST_PORT) }
+                : {}),
             user: 'root',
             database,
             connectionLimit: 3,
@@ -188,6 +217,8 @@ test(
                 decision('110101999', 'keep_local'),
             ]);
             assert.equal(partial.pending, 1);
+            assert.equal((await service.status()).pending_conflicts, 1);
+            assert.equal((await service.status()).has_conflicts, true);
             const before = calls.length;
             await service.run(date);
             assert.equal((await service.status()).jobs[0].status, 'conflicts');
@@ -196,6 +227,8 @@ test(
                 decision('110101998', 'delete_local'),
             ]);
             assert.equal(ready.ready, true);
+            assert.equal((await service.status()).pending_conflicts, 0);
+            assert.equal((await service.status()).has_conflicts, false);
             // 人工决定后本地数据变化，重新分析必须清除失效决定并再次等待。
             await pool.query(
                 "UPDATE region SET name_cn='已变化的村' WHERE id=4",
@@ -216,7 +249,47 @@ test(
             await service.resolve(2027011000, [
                 decision('110101999', 'keep_local'),
             ]);
+            // 旧任务状态残留为 conflicts，但所有有效冲突已决定，仍可恢复。
+            await pool.query(
+                "UPDATE region_sync_job SET status='conflicts' WHERE version=2027011000",
+            );
+            assert.equal((await service.status()).has_conflicts, false);
             await service.run(date);
+            assert.equal((await service.status()).jobs[0].status, 'ready');
+            const [[preview]] = await pool.query(
+                "SELECT fingerprint FROM region_change_review WHERE id='mca:2027011000'",
+            );
+            const other = await pool.getConnection();
+            try {
+                await other.query("SELECT GET_LOCK('region-data-patch',0)");
+                await assert.rejects(
+                    service.run(date, true, {
+                        version: 2027011000,
+                        fingerprint: preview.fingerprint,
+                    }),
+                    /其他数据更新/,
+                );
+            } finally {
+                await other.query("SELECT RELEASE_LOCK('region-data-patch')");
+                other.release();
+            }
+            const originalApply = service.apply;
+            service.apply = async () => {
+                throw new Error('发布中断');
+            };
+            await assert.rejects(
+                service.run(date, true, {
+                    version: 2027011000,
+                    fingerprint: preview.fingerprint,
+                }),
+                /发布中断/,
+            );
+            assert.equal((await service.status()).next_job.status, 'ready');
+            service.apply = originalApply;
+            await service.run(date, true, {
+                version: 2027011000,
+                fingerprint: preview.fingerprint,
+            });
             assert.equal(calls.length, before);
             ({ jobs, versions } = await service.status());
             assert.equal(jobs[0].status, 'completed');
@@ -282,6 +355,11 @@ test(
                 decision('110101999', 'keep_local'),
             ]);
             assert.equal(duplicate.ready, false);
+            assert.equal(
+                (await service.status()).jobs[0].status,
+                'completed',
+                'repeating a saved decision cannot reopen a completed task',
+            );
             // 换码保留内部ID及村级编码，并能从修改日志回退/重新应用。
             const [[county]] = await pool.query(
                 "SELECT id FROM region WHERE code='110101'",
@@ -308,6 +386,16 @@ test(
                         snapshotRows(root, trees),
                         2029011000,
                     );
+                    const [[review]] = await pool.query(
+                        "SELECT * FROM region_change_review WHERE id='mca:2029011000' AND status='ready'",
+                    );
+                    if (review)
+                        await service.apply(
+                            db,
+                            snapshotRows(root, trees),
+                            2029011000,
+                            review.fingerprint,
+                        );
                 } finally {
                     db.release();
                 }
@@ -365,4 +453,42 @@ test('Longgang direct village administration is a valid county leaf', () => {
 test('empty Shihezi branch is accepted and protects local descendants', () => {
     const data = node('659001000000', '石河子市', 3, '县级市');
     assert.equal(validateTree({ status: 200, data }, data.code), data);
+});
+
+test('MCA retries a transient empty response without discarding a valid branch', async () => {
+    const previous = global.fetch;
+    let requests = 0;
+    try {
+        global.fetch = async () =>
+            Response.json(
+                ++requests === 1
+                    ? { status: 200, data: null }
+                    : { status: 200, data: root },
+            );
+        const result = await requestTree('00', 2026);
+        assert.equal(result.code, '00');
+        assert.equal(requests, 2);
+    } finally {
+        global.fetch = previous;
+    }
+});
+
+test('sync status counts failed tasks independently of the recent job list', async () => {
+    const service = new McaSyncService({
+        query: async (sql) => {
+            if (sql.includes('FROM data_version')) return [[]];
+            if (sql.includes("WHERE status<>'completed'")) return [[]];
+            if (sql.includes('ORDER BY version DESC LIMIT 10'))
+                return [[{ status: 'completed' }]];
+            assert.match(
+                sql,
+                /SELECT COUNT\(\*\) FROM region_sync_job WHERE status='failed'/,
+            );
+            return [[{ pending: '123', failed: '4' }]];
+        },
+    });
+    const status = await service.status();
+    assert.equal(status.pending_conflicts, 123);
+    assert.equal(status.pending_failures, 4);
+    assert.equal(status.has_conflicts, true);
 });

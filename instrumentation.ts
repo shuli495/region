@@ -6,11 +6,7 @@ export async function register() {
         return;
     const { adminToken } = await import('./config/AdminToken');
     adminToken();
-    if (
-        process.env.REGION_VERSION_CHECK_ENABLED === 'false' ||
-        !process.env.MINE_MYSQL_HOST
-    )
-        return;
+    if (!process.env.MINE_MYSQL_HOST) return;
     const { CronJob } = await import('cron');
     const { initialize } = await import('./app/service/Runtime');
     const { default: version } = await import('./app/service/VersionService');
@@ -21,9 +17,21 @@ export async function register() {
     state.regionSchedule = true;
     const run = () => {
         void initialize()
-            .then(() => version.checkNewVersion())
+            .then(async () => {
+                const state = await version.fullSync.status();
+                await version.distribution.flush().catch(console.error);
+                if (state.running || state.empty) return;
+                return Promise.all([
+                    process.env.REGION_VERSION_CHECK_ENABLED === 'true'
+                        ? version.checkNewVersion().catch(console.error)
+                        : undefined,
+                    process.env.OVERSEAS_SYNC_ENABLED === 'true'
+                        ? version.overseas.run().catch(console.error)
+                        : undefined,
+                ]);
+            })
             .catch(console.error);
     };
-    new CronJob('0 0 * * * *', run, null, true, 'Asia/Shanghai');
+    new CronJob('0 * * * * *', run, null, true, 'Asia/Shanghai');
     run();
 }

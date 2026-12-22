@@ -171,7 +171,7 @@ async function readRows(inputDirectory, callback) {
 
 function parseArguments(argv) {
     const options = {
-        input: path.resolve('data/full'),
+        input: path.resolve('scripts/legacy/sql'),
         output: path.resolve('tmp/region-data'),
         chunkMb: 45,
     };

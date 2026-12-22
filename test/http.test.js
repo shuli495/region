@@ -10,6 +10,17 @@ test('Next HTTP handlers authorize every management route before connecting to t
         process.env.REGION_ADMIN_TOKEN = 'a'.repeat(32);
         for (const path of [
             '',
+            '/reviews',
+            '/reviews/detail',
+            '/reviews/node',
+            '/reviews/publish',
+            '/reviews/discard',
+            '/reviews/recheck',
+            '/reviews/conflicts',
+            '/reviews/decide',
+            '/reviews/parents',
+            '/reviews/map-parent',
+            '/reviews/archive-legacy',
             '/changes',
             '/releases',
             '/releases/attach',
@@ -22,11 +33,16 @@ test('Next HTTP handlers authorize every management route before connecting to t
             '/patches/apply',
             '/regions',
             '/regions/search',
+            '/regions/logo',
             '/api-keys',
             '/api-keys/update',
             '/api-keys/revoke',
             '/api-keys/rotate',
             '/usage',
+            '/overseas',
+            '/overseas/conflicts',
+            '/overseas/resolve',
+            '/schedule',
         ]) {
             for (const method of ['GET', 'POST']) {
                 const response = await handle(

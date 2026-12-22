@@ -13,8 +13,9 @@
         "build:services": "tsc -p tsconfig.services.json",
         "typecheck": "tsc --noEmit",
         "test": "npm run test:security",
-        "test:security": "npm run build:services && node --test --test-concurrency=1 test/*.test.js",
+        "test:security": "npm run build:services && REGION_EXPORT_ENABLED=false node --test --test-concurrency=1 test/*.test.js",
         "data:build": "node --env-file-if-exists=.env.local scripts/build-region-data.js",
+        "data:sync-overseas": "npm run build:services && node --env-file-if-exists=.env.local scripts/sync-overseas.js",
         "data:load": "npm run build:services && node --env-file-if-exists=.env.local scripts/load-region-data.js"
     },
     "dependencies": {
@@ -37,6 +38,6 @@
         "typescript": "^5.9.3"
     },
     "engines": {
-        "node": ">=22.0.0"
+        "node": ">=22.13.0"
     }
 }

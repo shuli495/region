@@ -53,10 +53,18 @@ test('code plan handles occupied codes without merging unrelated local entities'
 });
 test(
     'MySQL official-code policy publishes mappings, retains children and supports rollback/replay',
-    { skip: !process.env.MCA_TEST_SOCKET },
+    { skip: !(process.env.MCA_TEST_SOCKET || process.env.MCA_TEST_PORT) },
     async () => {
         const mysql = require('mysql2/promise');
-        const opts = { socketPath: process.env.MCA_TEST_SOCKET, user: 'root' };
+        const opts = {
+            socketPath: process.env.MCA_TEST_PORT
+                ? undefined
+                : process.env.MCA_TEST_SOCKET,
+            ...(process.env.MCA_TEST_PORT
+                ? { host: '127.0.0.1', port: Number(process.env.MCA_TEST_PORT) }
+                : {}),
+            user: 'root',
+        };
         const admin = await mysql.createConnection(opts);
         const database = `code_policy_test_${process.pid}_${Date.now()}`;
         await admin.query(`CREATE DATABASE ${database}`);
@@ -129,6 +137,14 @@ test(
             const db = await pool.getConnection();
             try {
                 await service.apply(db, remote, 2026091700);
+                assert.equal(
+                    (await snap()).region.find((r) => r.id === 4).code,
+                    '110101100',
+                );
+                const [[review]] = await pool.query(
+                    "SELECT fingerprint FROM region_change_review WHERE id='mca:2026091700'",
+                );
+                await service.apply(db, remote, 2026091700, review.fingerprint);
             } finally {
                 db.release();
             }

@@ -1,5 +1,7 @@
 // 表列名
 type TableColumn =
+    | 'logo'
+    | 'logo_custom'
     | 'id'
     | 'parent_id'
     | 'code'

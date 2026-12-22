@@ -1,5 +1,21 @@
+import { readVersionState, recordGlobalVersion } from './GlobalVersion';
+import {
+    reviewHash,
+    operationImages,
+    saveReview,
+    completeReview,
+    reviewImages,
+} from './ChangeReview';
+import {
+    SCHEDULE_SCHEMA,
+    readSchedule,
+    defaultSchedule,
+    calendarOccurrence,
+    type SyncSchedule,
+} from './SyncSchedule';
 import { planRemoteCodes } from './RemoteCodePlan';
 import {
+    DataHistoryService,
     HISTORY_SCHEMA,
     capture,
     record,
@@ -9,8 +25,14 @@ import {
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Pool, PoolConnection } from 'mysql2/promise';
+import { queueRelease, flushExports } from './DataFiles';
 
 export const SYNC_SCHEMA = [
+    `CREATE TABLE IF NOT EXISTS region_sync_identity (
+    version INT UNSIGNED NOT NULL, region_id INT UNSIGNED NOT NULL, previous_code VARCHAR(32) NOT NULL,
+    previous_name VARCHAR(64) NOT NULL, official_code VARCHAR(12) NULL, official_name VARCHAR(64) NOT NULL,
+    PRIMARY KEY(version,region_id), UNIQUE KEY official_node(version,official_code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
     `CREATE TABLE IF NOT EXISTS region_sync_job (
         version INT UNSIGNED PRIMARY KEY, source_year INT NOT NULL,
         status VARCHAR(16) NOT NULL DEFAULT 'fetching',
@@ -54,6 +76,7 @@ interface Row {
     level_type: number;
     level: number;
     preserve_children: boolean;
+    source_names?: string[];
 }
 const MAINLAND =
     '11 12 13 14 15 21 22 23 31 32 33 34 35 36 37 41 42 43 44 45 46 50 51 52 53 54 61 62 63 64 65'.split(
@@ -81,10 +104,27 @@ const TYPES: Record<number, Record<string, number>> = {
         街道: 760,
         区公所: 770,
         兵团: 780,
+        团: 780,
+        农场: 790,
+        牧场: 790,
     },
 };
 
-export function dueVersion(now = new Date()): number | null {
+export function dueVersion(
+    now = new Date(),
+    schedule: SyncSchedule = defaultSchedule,
+): number | null {
+    if (schedule.china) {
+        const due = calendarOccurrence(schedule.china, now, false);
+        return due
+            ? Number(
+                  new Date(due.getTime() + 8 * 3600000)
+                      .toISOString()
+                      .slice(0, 10)
+                      .replaceAll('-', ''),
+              )
+            : null;
+    }
     const parts = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Shanghai',
         year: 'numeric',
@@ -94,8 +134,11 @@ export function dueVersion(now = new Date()): number | null {
         hourCycle: 'h23',
     }).formatToParts(now);
     const p = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-    if (`${p.month}${p.day}${p.hour}` < '011002') return null;
-    return Number(`${p.year}0110`);
+    const month = String(schedule.chinaMonth).padStart(2, '0');
+    const day = String(schedule.chinaDay).padStart(2, '0');
+    const hour = String(schedule.chinaHour).padStart(2, '0');
+    if (`${p.month}${p.day}${p.hour}` < `${month}${day}${hour}`) return null;
+    return Number(`${p.year}${month}${day}`);
 }
 
 export function validateTree(payload: any, code: string): Node {
@@ -108,8 +151,8 @@ export function validateTree(payload: any, code: string): Node {
     ) {
         throw new Error(`接口响应异常或根代码不匹配: ${code}`);
     }
-    const seen = new Set<string>();
-    function visit(n: Node, parentLevel: number) {
+    const seen = new Map<string, { node: Node; parent: string | null }>();
+    function visit(n: Node, parentLevel: number, parent: string | null = null) {
         // 港澳台不在本次省地县乡同步范围。
         if (
             n?.level === 1 &&
@@ -118,20 +161,29 @@ export function validateTree(payload: any, code: string): Node {
             return;
         if (
             !n ||
-            seen.has(n.code) ||
             !Array.isArray(n.children) ||
             !Number.isInteger(n.level) ||
             n.level <= parentLevel ||
             n.level > 4
         )
             throw new Error(`区划树结构异常: ${code}`);
-        seen.add(n.code);
+        const previous = seen.get(n.code);
+        if (
+            previous &&
+            (previous.parent !== parent ||
+                previous.node.level !== n.level ||
+                previous.node.type !== n.type ||
+                previous.node.children.length ||
+                n.children.length)
+        )
+            throw new Error(`区划树结构异常: ${code}`);
+        seen.set(n.code, { node: n, parent });
         if (
             n.level !== 0 &&
             (!/^\d{12}$/.test(n.code) || !n.name || !TYPES[n.level]?.[n.type])
         )
             throw new Error(`未知代码或类型: ${n.code} ${n.type}`);
-        for (const child of n.children) visit(child, n.level);
+        for (const child of n.children) visit(child, n.level, n.code);
     }
     visit(root, -1);
     if (code === '00') {
@@ -168,7 +220,24 @@ export function snapshotRows(root: Node, branches: Map<string, Node>): Row[] {
         if (!/^0*$/.test(n.code.slice(length)))
             throw new Error(`代码后缀异常: ${n.code}`);
         const code = n.code.slice(0, length);
-        if (rows.has(code)) throw new Error(`重复区划代码: ${code}`);
+        const previous = rows.get(code);
+        if (previous) {
+            if (
+                previous.parent !== parent ||
+                previous.level_type !== TYPES[n.level][n.type] ||
+                !previous.preserve_children ||
+                n.children.length
+            )
+                throw new Error(`重复区划代码: ${code}`);
+            if (previous.name !== n.name)
+                previous.source_names = [
+                    ...new Set([
+                        ...(previous.source_names || [previous.name]),
+                        n.name,
+                    ]),
+                ].sort();
+            return;
+        }
         rows.set(code, {
             code,
             parent,
@@ -192,13 +261,22 @@ export async function requestTree(code: string, year: number): Promise<Node> {
     url.searchParams.set('maxLevel', '2');
     // 全国默认请求返回省级及地级/直属县级节点。
     if (code !== '00') url.searchParams.set('code', code);
-    const response = await fetch(url, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(20000),
-    });
-    if (!response.ok)
-        throw new Error(`民政部 HTTP ${response.status}: ${code}`);
-    return validateTree(await response.json(), code);
+    let failure: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            const response = await fetch(url, {
+                headers: { Accept: 'application/json' },
+                signal: AbortSignal.timeout(60000),
+            });
+            if (!response.ok)
+                throw new Error(`民政部 HTTP ${response.status}: ${code}`);
+            return validateTree(await response.json(), code);
+        } catch (error) {
+            failure = error;
+            if (attempt < 2) await delay(500 * (attempt + 1));
+        }
+    }
+    throw failure;
 }
 
 export class McaSyncService {
@@ -210,7 +288,7 @@ export class McaSyncService {
     ) {}
 
     async setup() {
-        for (const sql of [...SYNC_SCHEMA, ...HISTORY_SCHEMA])
+        for (const sql of [SCHEDULE_SCHEMA, ...SYNC_SCHEMA, ...HISTORY_SCHEMA])
             await this.pool.query(sql);
     }
     async status() {
@@ -220,11 +298,34 @@ export class McaSyncService {
         const [jobs] = await this.pool.query(
             'SELECT * FROM region_sync_job ORDER BY version DESC LIMIT 10',
         );
-        return { versions, jobs };
+        const [[conflicts]]: any = await this.pool.query(
+            "SELECT COUNT(*) AS pending, (SELECT COUNT(*) FROM region_sync_job WHERE status='failed') AS failed FROM region_sync_conflict c JOIN region_sync_job j ON j.version=c.version WHERE j.status<>'completed' AND c.active=1 AND c.resolution IS NULL",
+        );
+        const [[nextJob]]: any = await this.pool.query(
+            "SELECT * FROM region_sync_job WHERE status<>'completed' ORDER BY version LIMIT 1",
+        );
+        return {
+            versions,
+            running: this.running,
+            jobs,
+            pending_conflicts: Number(conflicts.pending),
+            pending_failures: Number(conflicts.failed),
+            has_conflicts: Number(conflicts.pending) > 0,
+            next_job: nextJob || null,
+        };
     }
 
-    async run(now = new Date(), immediate = false) {
-        if (this.running) return;
+    async run(
+        now = new Date(),
+        immediate = false,
+        approval?: { version: number; fingerprint: string },
+        started?: () => void,
+    ) {
+        if (this.running) {
+            if (started) throw new Error('同步中');
+            if (approval) throw new Error('任务正在核对，请稍后发布');
+            return;
+        }
         this.running = true;
         let db: PoolConnection;
         let version: number;
@@ -234,12 +335,35 @@ export class McaSyncService {
             const [[lock]]: any = await db.query(
                 "SELECT GET_LOCK('region-data-patch',0) AS acquired",
             );
-            if (Number(lock.acquired) !== 1) return;
+            if (Number(lock.acquired) !== 1) {
+                if (approval || started)
+                    throw new Error('其他数据更新正在运行');
+                return;
+            }
             locked = true;
             const [[pending]]: any = await db.query(
                 "SELECT * FROM region_sync_job WHERE status <> 'completed' ORDER BY version LIMIT 1",
             );
-            if (pending?.status === 'conflicts') return;
+            if (approval && Number(pending?.version) !== approval.version)
+                throw new Error('待发布任务已变化，请刷新');
+            if (pending?.status === 'ready' && !approval) {
+                if (started)
+                    throw new Error('当前批次尚待确认，请先处理差异或发布。');
+                return;
+            }
+            if (pending?.status === 'conflicts') {
+                const [[conflicts]]: any = await db.execute(
+                    'SELECT COUNT(*) AS n FROM region_sync_conflict WHERE version=? AND active=1 AND resolution IS NULL',
+                    [pending.version],
+                );
+                if (Number(conflicts.n) > 0) {
+                    if (started)
+                        throw new Error(
+                            '当前批次尚待确认，请先处理差异或发布。',
+                        );
+                    return { status: 'conflicts' };
+                }
+            }
             const [[current]]: any = await db.query(
                 'SELECT version FROM data_version WHERE scope=2',
             );
@@ -258,7 +382,25 @@ export class McaSyncService {
                     .format(now)
                     .replaceAll('-', ''),
             );
-            const scheduled = dueVersion(now);
+            const schedule = await readSchedule(this.pool);
+            if (
+                !immediate &&
+                pending?.status === 'failed' &&
+                pending.updated_at &&
+                now.getTime() - new Date(pending.updated_at).getTime() <
+                    schedule.chinaRetryHours * 3600000
+            )
+                return;
+            const scheduled = dueVersion(now, schedule);
+            if (!pending && !immediate && schedule.china) {
+                const due = calendarOccurrence(schedule.china, now, false);
+                if (!due) return;
+                const [[last]]: any = await db.query(
+                    "SELECT MAX(updated_at) AS completed_at FROM region_sync_job WHERE status='completed'",
+                );
+                if (last?.completed_at && new Date(last.completed_at) >= due)
+                    return;
+            }
             version =
                 pending?.version ||
                 (immediate
@@ -276,9 +418,18 @@ export class McaSyncService {
                 version = Math.max(version, Number(latestJob.version || 0) + 1);
             }
             if (!version) return;
-            if (!pending && !immediate && currentDate >= scheduled) return;
+            if (
+                !pending &&
+                !immediate &&
+                !schedule.china &&
+                currentDate >= scheduled
+            )
+                return;
             // 保持与已有YYYYMMDDNN版本一致，年度任务序号从00开始。
-            if (!pending && !immediate) version *= 100;
+            if (!pending && !immediate)
+                version = schedule.china
+                    ? Math.max(version * 100, currentNumber + 1)
+                    : version * 100;
             const [[knownJob]]: any = await db.execute(
                 'SELECT status FROM region_sync_job WHERE version=?',
                 [version],
@@ -286,7 +437,8 @@ export class McaSyncService {
             if (knownJob?.status === 'completed') return;
             const year =
                 pending?.source_year ||
-                Math.floor(today / 10000) - (immediate ? 0 : 1);
+                Math.floor(today / 10000) -
+                    (immediate || schedule.china ? 0 : 1);
             await db.execute(
                 'INSERT IGNORE INTO region_sync_job(version,source_year) VALUES(?,?)',
                 [version, year],
@@ -295,6 +447,7 @@ export class McaSyncService {
                 "UPDATE region_sync_job SET status='fetching',attempts=attempts+1,last_error=NULL WHERE version=?",
                 [version],
             );
+            started?.();
             const [saved]: any = await db.execute(
                 'SELECT code,payload FROM region_sync_branch WHERE version=?',
                 [version],
@@ -349,28 +502,28 @@ export class McaSyncService {
                 "UPDATE region_sync_job SET status='applying',current_code=NULL WHERE version=?",
                 [version],
             );
-            await this.apply(db, rows, version);
+            return await this.apply(db, rows, version, approval?.fingerprint);
         } catch (error) {
             if (db && version && locked) {
                 await db.rollback();
+                const message = String(error.message).slice(0, 10000);
+                // A failed publish must leave the saved preview available for a retry.
                 await db.execute(
-                    "UPDATE region_sync_job SET status='failed',last_error=? WHERE version=?",
-                    [String(error.message).slice(0, 10000), version],
+                    `UPDATE region_sync_job j SET status=IF(EXISTS(
+                        SELECT 1 FROM region_change_review r WHERE r.id=CONCAT('mca:',j.version) AND r.status='ready'
+                    ),'ready','failed'),last_error=? WHERE version=?`,
+                    [message, version],
                 );
             }
             throw error;
         } finally {
-            if (db) {
-                try {
-                    if (locked)
-                        await db.query(
-                            "SELECT RELEASE_LOCK('region-data-patch')",
-                        );
-                } finally {
-                    db.release();
-                }
+            try {
+                if (locked)
+                    await db.query("SELECT RELEASE_LOCK('region-data-patch')");
+            } finally {
+                this.running = false;
+                db?.release();
             }
-            this.running = false;
         }
     }
 
@@ -382,7 +535,8 @@ export class McaSyncService {
             const [[lock]]: any = await db.query(
                 "SELECT GET_LOCK('region-data-patch',0) AS acquired",
             );
-            if (Number(lock.acquired) !== 1) throw new Error('同步任务正在运行');
+            if (Number(lock.acquired) !== 1)
+                throw new Error('同步任务正在运行');
             locked = true;
             await db.beginTransaction();
             const [[job]]: any = await db.execute(
@@ -467,6 +621,7 @@ export class McaSyncService {
             action: string;
             fingerprint: string;
             target_code?: string;
+            expected_action?: string | null;
         }[],
     ) {
         this.validVersion(version);
@@ -480,9 +635,12 @@ export class McaSyncService {
                 (r) =>
                     !r ||
                     !/^\d{6}(\d{3})?$/.test(r.code) ||
-                    !['keep_local', 'delete_local', 'replace_code'].includes(
-                        r.action,
-                    ) ||
+                    ![
+                        'keep_local',
+                        'delete_local',
+                        'replace_code',
+                        'reset',
+                    ].includes(r.action) ||
                     !/^[a-f0-9]{64}$/.test(r.fingerprint) ||
                     (r.action === 'replace_code' &&
                         (!/^\d{6}(\d{3})?$/.test(r.target_code || '') ||
@@ -505,7 +663,10 @@ export class McaSyncService {
                 'SELECT status FROM region_sync_job WHERE version=? FOR UPDATE',
                 [version],
             );
-            if (!job || !['conflicts', 'completed'].includes(job.status))
+            if (
+                !job ||
+                !['conflicts', 'ready', 'completed'].includes(job.status)
+            )
                 throw new Error('任务不处于待解决冲突状态');
             for (const item of resolutions) {
                 const [[conflict]]: any = await db.execute(
@@ -516,19 +677,24 @@ export class McaSyncService {
                     throw new Error(
                         `冲突已变化或不存在，请重新获取: ${item.code}`,
                     );
-                if (conflict.resolution) {
-                    if (conflict.resolution !== item.action)
-                        throw new Error(`冲突已选择其他方案: ${item.code}`);
-                    if (item.action === 'replace_code') {
-                        const [[mapping]]: any = await db.execute(
-                            'SELECT target_code FROM region_sync_code_map WHERE version=? AND code=?',
-                            [version, item.code],
-                        );
-                        if (mapping?.target_code !== item.target_code)
-                            throw new Error('冲突已选择其他换码目标');
-                    }
-                    continue;
+                if (
+                    Object.hasOwn(item, 'expected_action') &&
+                    (conflict.resolution ?? null) !==
+                        (item.expected_action ?? null)
+                )
+                    throw new Error('决定已被其他操作修改，请刷新');
+                if (job.status === 'completed') {
+                    if (
+                        conflict.resolution === item.action &&
+                        item.action !== 'replace_code'
+                    )
+                        continue;
+                    throw new Error('已发布版本不能修改');
                 }
+                await db.execute(
+                    'DELETE FROM region_sync_code_map WHERE version=? AND code=?',
+                    [version, item.code],
+                );
                 if (item.action === 'replace_code') {
                     const detail =
                         typeof conflict.detail === 'string'
@@ -575,7 +741,11 @@ export class McaSyncService {
                     throw new Error('已发布版本不能修改');
                 await db.execute(
                     'UPDATE region_sync_conflict SET resolution=?,resolved_at=CURRENT_TIMESTAMP WHERE version=? AND code=?',
-                    [item.action, version, item.code],
+                    [
+                        item.action === 'reset' ? null : item.action,
+                        version,
+                        item.code,
+                    ],
                 );
             }
             const [[count]]: any = await db.execute(
@@ -588,11 +758,16 @@ export class McaSyncService {
                     "UPDATE region_sync_job SET summary=JSON_SET(COALESCE(summary,JSON_OBJECT()),'$.pending',?) WHERE version=?",
                     [Number(count.n), version],
                 );
-            if (ready)
+            if (job.status !== 'completed') {
                 await db.execute(
-                    "UPDATE region_sync_job SET status='fetching',last_error=NULL WHERE version=?",
+                    "UPDATE region_change_review SET status='stale' WHERE id=?",
+                    [`mca:${version}`],
+                );
+                await db.execute(
+                    "UPDATE region_sync_job SET status='conflicts',last_error=NULL WHERE version=?",
                     [version],
                 );
+            }
             await db.commit();
             return { version, pending: Number(count.n), ready };
         } catch (error) {
@@ -747,27 +922,80 @@ export class McaSyncService {
         return { pending, keepIds, deleteRoots, codeMaps, count: roots.length };
     }
 
-    async apply(db: PoolConnection, rows: Row[], version: number) {
+    async apply(
+        db: PoolConnection,
+        rows: Row[],
+        version: number,
+        approval?: string,
+    ) {
         await db.beginTransaction();
         try {
+            const globalBefore = await readVersionState(db);
             const [[country]]: any = await db.query(
                 "SELECT id,depth FROM region WHERE name_cn='中国' AND level_type < 300",
             );
             if (!country) throw new Error('找不到中国根节点');
-            const [existing]: any = await db.query(
-                `WITH RECURSIVE cn AS (
+            const readMainland = async () =>
+                (
+                    await db.query(
+                        `WITH RECURSIVE cn AS (
                     SELECT id,code,parent_id,depth,level_type,name_cn FROM region
                     WHERE parent_id=? AND code IN (?)
                     UNION ALL
                     SELECT r.id,r.code,r.parent_id,r.depth,r.level_type,r.name_cn
                     FROM region r JOIN cn ON r.parent_id=cn.id
                     WHERE r.level_type BETWEEN 300 AND 799
-                ) SELECT * FROM cn`,
-                [country.id, MAINLAND.map((prefix) => `${prefix}0000`)],
-            );
+                ) SELECT * FROM cn ORDER BY id`,
+                        [country.id, MAINLAND.map((prefix) => `${prefix}0000`)],
+                    )
+                )[0] as any[];
+            const existing = await readMainland();
             const local = new Map<string, any>(
                 existing.map((r: any) => [r.code, r]),
             );
+            // Conflicting source names cannot select a new canonical name. Preserve the known local leaf.
+            for (const row of rows.filter((r) => r.source_names)) {
+                const previous = local.get(row.code);
+                if (!previous)
+                    throw new Error(
+                        `接口对新增地区返回多个名称，需核对: ${row.code}`,
+                    );
+                row.name = previous.name_cn;
+            }
+            const checksum = createHash('sha256')
+                .update(
+                    JSON.stringify(
+                        [...rows].sort((a, b) => a.code.localeCompare(b.code)),
+                    ),
+                )
+                .digest('hex');
+            // An identical official snapshot must not recreate previously settled differences.
+            if (!approval) {
+                const [[same]]: any = await db.execute(
+                    "SELECT j.summary->>'$.result_hash' as resultHash FROM data_version d JOIN region_data_release r ON r.version=d.version AND r.scope=2 JOIN region_sync_job j ON j.summary->>'$.published_version'=d.version AND j.status='completed' WHERE d.scope=2 AND d.checksum=? AND r.status='applied' AND r.source='mca' AND NOT EXISTS (SELECT 1 FROM region_sync_conflict WHERE version=?)",
+                    [checksum, version],
+                );
+                if (
+                    same?.resultHash &&
+                    same.resultHash === reviewHash(existing)
+                ) {
+                    await db.execute(
+                        "UPDATE region_sync_job SET status='completed',summary=?,current_code=NULL,last_error=NULL WHERE version=?",
+                        [
+                            JSON.stringify({
+                                pending: 0,
+                                nodes: rows.length,
+                                added: 0,
+                                changed: 0,
+                                removed: 0,
+                            }),
+                            version,
+                        ],
+                    );
+                    await db.commit();
+                    return { status: 'completed', version: null };
+                }
+            }
             const desired = new Set(rows.map((r) => r.code));
             // 空数组表示来源未提供下级，按本地父子关系保护整棵后代树。
             const emptyCodes = new Set(
@@ -800,9 +1028,133 @@ export class McaSyncService {
                   )
                 : [[{ total: 0 }]];
 
+            // An earlier import may have created an empty official-code duplicate alongside
+            // a fully populated township. Keep the populated ID and its entire subtree.
+            const duplicates = new Set<number>();
+            const identities = new Map<number, string>();
+            const confirmed = new Map<number, string>();
+            const retainedNames = new Map<number, string>();
+            const officialByCode = new Map(rows.map((row) => [row.code, row]));
+            if (preferred) {
+                const [corrections]: any = await db.execute(
+                    'SELECT * FROM region_sync_identity WHERE version=?',
+                    [version],
+                );
+                for (const correction of corrections) {
+                    const previous = local.get(correction.previous_code);
+                    if (correction.official_code === null) {
+                        if (
+                            !previous ||
+                            previous.id !== correction.region_id ||
+                            previous.name_cn !== correction.previous_name ||
+                            previous.level_type < 700
+                        )
+                            throw new Error('本地保留项已变化');
+                        retainedNames.set(
+                            previous.id,
+                            correction.official_name,
+                        );
+                        continue;
+                    }
+                    const official = officialByCode.get(
+                        correction.official_code,
+                    );
+                    if (
+                        !previous ||
+                        previous.id !== correction.region_id ||
+                        previous.name_cn !== correction.previous_name ||
+                        !official ||
+                        official.level !== 4 ||
+                        official.name !== correction.official_name ||
+                        (previous.code !== official.code &&
+                            previous.parent_id !==
+                                local.get(official.parent)?.id)
+                    )
+                        throw new Error(
+                            '历史区划与本次来源不匹配 ' +
+                                correction.previous_code +
+                                ' ' +
+                                correction.official_code +
+                                ' ' +
+                                correction.official_name,
+                        );
+                    identities.set(previous.id, official.name);
+                    confirmed.set(previous.id, official.code);
+                }
+                const [placeholders]: any = await db.query(
+                    `SELECT r.id FROM region r LEFT JOIN region_detail d ON d.region_id=r.id
+                    WHERE r.level_type BETWEEN 700 AND 799 AND r.has_children=0 AND d.region_id IS NULL
+                    AND r.name_en IS NULL AND r.name_local IS NULL AND r.name_pinyin IS NULL AND r.name_jianpin IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM region child WHERE child.parent_id=r.id)`,
+                );
+                const empty = new Set(placeholders.map((r: any) => r.id));
+                const siblings = new Map<string, any[]>();
+                const remoteCounts = new Map<string, number>();
+                for (const node of existing) {
+                    const key =
+                        node.parent_id +
+                        ':' +
+                        (identities.get(node.id) ?? node.name_cn);
+                    if (!siblings.has(key)) siblings.set(key, []);
+                    siblings.get(key)!.push(node);
+                }
+                for (const row of rows) {
+                    const key = row.parent + ':' + row.name;
+                    remoteCounts.set(key, (remoteCounts.get(key) || 0) + 1);
+                }
+                for (const row of rows) {
+                    const node = local.get(row.code);
+                    if (
+                        row.level !== 4 ||
+                        row.source_names ||
+                        !node ||
+                        !empty.has(node.id) ||
+                        node.name_cn !== row.name ||
+                        node.parent_id !== local.get(row.parent)?.id ||
+                        remoteCounts.get(row.parent + ':' + row.name) !== 1
+                    )
+                        continue;
+                    const group = siblings.get(
+                        node.parent_id + ':' + row.name,
+                    )!;
+                    const other = group.find((n) => n.id !== node.id);
+                    if (
+                        group.length === 2 &&
+                        other &&
+                        !empty.has(other.id) &&
+                        (other.level_type === node.level_type ||
+                            identities.has(other.id)) &&
+                        !other.code.startsWith('local:')
+                    )
+                        duplicates.add(node.id);
+                }
+            }
             const plan = preferred
-                ? planRemoteCodes(existing, rows, country.id)
+                ? planRemoteCodes(
+                      existing
+                          .filter((r: any) => !duplicates.has(r.id))
+                          .map((node: any) =>
+                              identities.has(node.id)
+                                  ? {
+                                        ...node,
+                                        name_cn: identities.get(node.id),
+                                    }
+                                  : node,
+                          ),
+                      rows,
+                      country.id,
+                      confirmed,
+                  )
                 : null;
+            if (plan) {
+                const mapped = new Map(
+                    plan.codeMaps.map((m) => [m.id, m.target]),
+                );
+                for (const [id, code] of confirmed) {
+                    if (mapped.has(id) && mapped.get(id) !== code)
+                        throw new Error('历史编号未匹配 ' + id);
+                }
+            }
             const decisions = preferred
                 ? {
                       pending: 0,
@@ -818,12 +1170,80 @@ export class McaSyncService {
                       protectedIds,
                       version,
                   );
+            for (const row of rows.filter((r) => r.source_names)) {
+                const previous = local.get(row.code);
+                decisions.keepIds.add(previous.id);
+                const detail = {
+                    description: '接口同一代码返回多个名称，暂保留本地数据',
+                    local: previous,
+                    source_names: row.source_names,
+                    remote_candidates: [] as any[],
+                    options: [
+                        {
+                            action: 'keep_local',
+                            description: '保留本地，等待来源明确',
+                        },
+                    ],
+                };
+                const fingerprint = createHash('sha256')
+                    .update(JSON.stringify(detail))
+                    .digest('hex');
+                await db.execute(
+                    "INSERT INTO region_sync_conflict(version,code,kind,detail,fingerprint,active,resolution) VALUES(?,?,'ambiguous_source',?,?,1,'keep_local') ON DUPLICATE KEY UPDATE active=1,detail=VALUES(detail),fingerprint=VALUES(fingerprint),resolution='keep_local'",
+                    [version, row.code, JSON.stringify(detail), fingerprint],
+                );
+                decisions.count++;
+            }
             if (decisions.pending) {
+                await db.execute(
+                    "UPDATE region_change_review SET status='stale' WHERE id=?",
+                    [`mca:${version}`],
+                );
+                await recordGlobalVersion(db, globalBefore);
                 await db.commit();
-                return;
+                return { status: 'conflicts' };
             }
             await assertClean(db);
+            const reviewId = `mca:${version}`;
+            const fingerprint = reviewHash([
+                rows,
+                existing,
+                [...decisions.keepIds].sort(),
+                decisions.deleteRoots,
+                decisions.codeMaps,
+                [...duplicates].sort(),
+                [...retainedNames].sort(),
+                preferred,
+            ]);
+            const [[review]]: any = await db.execute(
+                'SELECT * FROM region_change_review WHERE id=?',
+                [reviewId],
+            );
+            const publishing = Boolean(
+                approval &&
+                review?.status === 'ready' &&
+                review.fingerprint === approval &&
+                fingerprint === approval,
+            );
+            if (publishing)
+                await new DataHistoryService(this.pool).checkImages(
+                    db,
+                    await reviewImages(db, reviewId),
+                    'before',
+                );
             await capture(db);
+            await db.query('SAVEPOINT sync_preview');
+            if (duplicates.size) {
+                for (const [code, r] of local)
+                    if (duplicates.has(r.id)) local.delete(code);
+                await db.query(
+                    'DELETE FROM region_search WHERE region_id IN (?)',
+                    [[...duplicates]],
+                );
+                await db.query('DELETE FROM region WHERE id IN (?)', [
+                    [...duplicates],
+                ]);
+            }
             const movingIds = new Set(decisions.codeMaps.map((m) => m.id));
             const originals = new Map(
                 decisions.codeMaps.map((m) => [m.id, local.get(m.code)]),
@@ -833,7 +1253,7 @@ export class McaSyncService {
                 if (occupant && !movingIds.has(occupant.id))
                     throw new Error(`换码目标未迁出: ${mapping.target}`);
                 const original = originals.get(mapping.id);
-                const target = rows.find((r) => r.code === mapping.target);
+                const target = officialByCode.get(mapping.target);
                 if (
                     !original ||
                     (!preferred &&
@@ -861,6 +1281,13 @@ export class McaSyncService {
                     ...originals.get(mapping.id),
                     code: mapping.target,
                 });
+            }
+            for (const [id, name] of retainedNames) {
+                if (decisions.keepIds.has(id))
+                    await db.execute('UPDATE region SET name_cn=? WHERE id=?', [
+                        name,
+                        id,
+                    ]);
             }
             let added = 0,
                 changed = 0,
@@ -982,34 +1409,88 @@ export class McaSyncService {
                     [version],
                 );
             }
-            const checksum = createHash('sha256')
-                .update(
-                    JSON.stringify(
-                        [...rows].sort((a, b) => a.code.localeCompare(b.code)),
-                    ),
-                )
-                .digest('hex');
-            const publishedVersion = await registerAuto(
-                db,
-                version,
-                `民政部同步任务 ${version}`,
-                checksum,
-            );
-            await record(
+            const recorded = await record(
                 db,
                 'mca',
                 `民政部同步任务 ${version}`,
-                publishedVersion,
+                null,
             );
+            const images = await operationImages(db, recorded.operation_id);
+            const summary = {
+                pending: 0,
+                nodes: rows.length,
+                conflicts: decisions.count,
+                kept_local_nodes: decisions.keepIds.size,
+                merged_duplicates: duplicates.size,
+                recoded: decisions.codeMaps.length,
+            };
+            if (!publishing) {
+                await db.query('ROLLBACK TO SAVEPOINT sync_preview');
+                const review = await saveReview(
+                    db,
+                    {
+                        id: reviewId,
+                        source: 'mca',
+                        scope: 2,
+                        title: `中国区划同步 · ${version}`,
+                        fingerprint,
+                        summary,
+                    },
+                    images,
+                );
+                const status = images.length ? 'ready' : 'completed';
+                if (!images.length) await completeReview(db, reviewId, null);
+                await db.execute(
+                    'UPDATE region_sync_job SET status=?,summary=?,last_error=NULL,current_code=NULL WHERE version=?',
+                    [
+                        status,
+                        JSON.stringify({
+                            ...review.summary,
+                            review_id: reviewId,
+                            fingerprint,
+                            pending: 0,
+                        }),
+                        version,
+                    ],
+                );
+                await recordGlobalVersion(db, globalBefore);
+                await db.commit();
+                return { ...review, status, needs_review: Boolean(approval) };
+            }
+            // The preview log is already inside this transaction; attach it to the one final release.
+            // assertClean must run before writing unassigned audit rows.
             await db.execute(
-                'INSERT INTO data_version(scope,version,checksum) VALUES(2,?,?) ON DUPLICATE KEY UPDATE version=VALUES(version),checksum=VALUES(checksum)',
-                [publishedVersion, checksum],
+                'DELETE FROM region_change_log WHERE operation_id=?',
+                [recorded.operation_id],
             );
+            const publishedVersion = images.length
+                ? await registerAuto(
+                      db,
+                      version,
+                      `民政部同步任务 ${version}`,
+                      checksum,
+                  )
+                : null;
+            if (publishedVersion)
+                await record(
+                    db,
+                    'mca',
+                    `民政部同步任务 ${version}`,
+                    publishedVersion,
+                );
+            await completeReview(db, reviewId, publishedVersion);
+            if (publishedVersion)
+                await db.execute(
+                    'INSERT INTO data_version(scope,version,checksum) VALUES(2,?,?) ON DUPLICATE KEY UPDATE version=VALUES(version),checksum=VALUES(checksum)',
+                    [publishedVersion, checksum],
+                );
             await db.execute(
                 "UPDATE region_sync_job SET status='completed',last_error=NULL,current_code=NULL,summary=? WHERE version=?",
                 [
                     JSON.stringify({
                         published_version: publishedVersion,
+                        result_hash: reviewHash(await readMainland()),
+                        merged_duplicates: duplicates.size,
                         remapped_codes: decisions.codeMaps.length,
                         code_policy: preferred ? 'prefer_remote' : 'individual',
                         local_extension_codes: plan?.localAliases.length || 0,
@@ -1024,7 +1505,11 @@ export class McaSyncService {
                     version,
                 ],
             );
+            if (publishedVersion) await queueRelease(db, publishedVersion);
+            await recordGlobalVersion(db, globalBefore);
             await db.commit();
+            await flushExports(this.pool).catch(console.error);
+            return { status: 'completed', version: publishedVersion };
         } catch (error) {
             await db.rollback();
             throw error;

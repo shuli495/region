@@ -1,3 +1,4 @@
+import { readVersionState, recordGlobalVersion } from './GlobalVersion';
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -122,7 +123,7 @@ function validate(patch: any): asserts patch is Patch {
         throw new Error('补丁删除编码无效');
 }
 export async function readPatches(
-    directory = path.join(process.cwd(), 'data/patches'),
+    directory = path.join(process.cwd(), 'scripts/legacy/patches'),
 ): Promise<Entry[]> {
     // 每次读取磁盘，让 git pull 后新增的包无需重新编译即可被发现。
     const files = (await readdir(directory))
@@ -149,7 +150,7 @@ export async function readPatches(
 export class PatchService {
     constructor(
         private pool: Pool,
-        private directory = path.join(process.cwd(), 'data/patches'),
+        private directory = path.join(process.cwd(), 'scripts/legacy/patches'),
     ) {}
     async setup() {
         await this.pool.query(PATCH_SCHEMA);
@@ -267,7 +268,9 @@ export class PatchService {
                 throw new Error('其他更新正在运行，请稍后重试');
             locked = true;
             await db.beginTransaction();
+            const globalBefore = await readVersionState(db);
             const result = await this.applyIn(db, false, expected);
+            await recordGlobalVersion(db, globalBefore);
             await db.commit();
             return result;
         } catch (error) {
@@ -313,6 +316,11 @@ export class PatchService {
         )
             throw new Error('待更新的数据包已变化，请刷新后重试');
         await assertClean(db as PoolConnection);
+        const [[reviews]]: any = await db.query(
+            "SELECT COUNT(*) AS n FROM region_change_review WHERE status='ready'",
+        );
+        if (Number(reviews.n))
+            throw new Error('存在待确认修改，请先发布或放弃，再导入数据包');
         if (!pending.length) return { applied: [], version: null };
         if (!initializing) await capture(db as PoolConnection);
         for (const { patch } of pending) await applyPatch(db, patch);
