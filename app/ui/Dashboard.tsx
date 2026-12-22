@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import RepositoryLink from './RepositoryLink';
 import ApiAccessPanel from './ApiAccessPanel';
 
 type Row = Record<string, any>;
@@ -1186,6 +1187,7 @@ export default function Dashboard() {
                 )}
                 <footer className="workspace-footer">
                     REGION <span>每一处坐标，每一次演进。</span>
+                    <RepositoryLink />
                     <span>全球行政区划管理平台</span>
                 </footer>
             </main>

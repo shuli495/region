@@ -420,6 +420,14 @@ tbody tr:hover {
     color: var(--muted);
     font-size: 13px;
 }
+.workspace-footer a {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.workspace-footer a:hover {
+    text-decoration: underline;
+}
 .workspace-footer {
     padding: 29px 0;
     display: flex;

@@ -2,6 +2,10 @@
     "name": "region",
     "version": "2.0.0",
     "description": "全球行政区划",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/shuli495/region.git"
+    },
     "scripts": {
         "dev": "next dev -p 3099",
         "build": "npm run build:services && next build",

@@ -1,3 +1,4 @@
+import RepositoryLink from '../ui/RepositoryLink';
 import type { Metadata } from 'next';
 export const dynamic = 'force-static';
 export const metadata: Metadata = {
@@ -373,6 +374,7 @@ export default function Docs() {
                     </section>
                     <footer className="workspace-footer">
                         REGION API <span>清晰的数据，稳定的连接。</span>
+                        <RepositoryLink />
                         <a href="/">管理控制台 ↗</a>
                     </footer>
                 </main>
