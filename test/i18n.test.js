@@ -67,6 +67,7 @@ test('all interface translation keys exist and English preserves interpolation p
     const files = [
         'Dashboard',
         'EditionPanel',
+        'SettingsPanel',
         'ApiAccessPanel',
         'ScheduleFields',
         'OverseasSyncPanel',

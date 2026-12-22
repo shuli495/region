@@ -81,7 +81,7 @@ test('IDs can collide without replacing a local-only node; a remote child follow
 test(
     'MySQL: dated base, net updates, divergent edits, deletion protection, replay and stale preview',
     { skip: !process.env.MCA_TEST_PORT && !process.env.MCA_TEST_SOCKET },
-    async () => {
+    async (t) => {
         const mysql = require('mysql2/promise');
         const opts = {
             user: 'root',
@@ -92,6 +92,7 @@ test(
         const root = await mysql.createConnection(opts);
         const dbs = [];
         const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'edition-test-'));
+        t.mock.method(process, 'cwd', () => dir);
         const old = process.env.REGION_RELEASE_DIRECTORY;
         process.env.REGION_RELEASE_DIRECTORY = dir;
         async function database() {
@@ -121,6 +122,8 @@ test(
             const base = await emit('base', 'v20261201');
             await assert.rejects(emit('update', 'v20261201'), /同一天/);
             await dest.svc.run({ action: 'init' });
+            const automatic = await database();
+            await automatic.svc.run({ action: 'init' });
             await dest.pool.query(
                 "update region set name_cn='本地' where id=2",
             );
@@ -167,6 +170,24 @@ test(
             );
             const patches = path.join(dir, 'patches');
             await fs.rename(patches, patches + '.held');
+            t.mock.method(global, 'fetch', async (url) => {
+                const file = path.join(
+                    dir,
+                    'full',
+                    path.basename(url.pathname),
+                );
+                return new Response(await fs.readFile(file));
+            });
+            process.env.REGION_RELEASE_DIRECTORY = path.join(dir, 'mirror');
+            await automatic.svc.checkUpdates();
+            const updated = await automatic.svc.status();
+            assert.equal(updated.installed, latest.version);
+            await dest.svc.checkUpdates();
+            const pending = await dest.svc.status();
+            assert.equal(pending.installed, base.version);
+            assert.equal(pending.job.status, 'preview');
+            assert.equal(pending.job.plan.conflicts, 2);
+            process.env.REGION_RELEASE_DIRECTORY = dir;
             const fresh = await database();
             await fresh.svc.run({ action: 'init' });
             assert.equal((await fresh.svc.status()).installed, latest.version);

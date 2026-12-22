@@ -1,4 +1,13 @@
 {
+    "配置": "Settings",
+    "数据包自动更新": "Automatic package updates",
+    "启动时及每小时检查更新": "Check at startup and every hour",
+    "更新包地址": "Package URL",
+    "留空使用默认 GitHub 仓库": "Leave blank to use the default GitHub repository",
+    "请输入有效的 HTTPS 数据包目录地址": "Enter a valid HTTPS package directory URL",
+    "自动更新设置格式错误": "Invalid automatic update settings",
+    "无法保存 .env.local，请检查目录写入权限": "Cannot save .env.local. Check directory write permissions.",
+    "无法读取 .env.local，请检查文件权限": "Cannot read .env.local. Check file permissions.",
     "等待批次进度": "Waiting for batch progress",
     "将重新应用此版本的修改，更新当前正式数据。": "Reapply the changes in this version to the current live data.",
     "将撤销此版本的修改，恢复至应用前的数据。": "Undo the changes in this version and restore the previous data.",

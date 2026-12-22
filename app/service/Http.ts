@@ -5,6 +5,7 @@ import VersionService from './VersionService';
 import RegionService from './RegionService';
 import Mysql from '../../config/db/Mysql';
 import { ApiAccessService } from './ApiAccessService';
+import { editionSettings, saveEditionSettings } from './EditionSettings';
 import { publicApi } from './PublicApi';
 
 function result(data: unknown, code = 200) {
@@ -104,6 +105,7 @@ export async function handle(request: Request, resource: 'version' | 'region') {
             'overseas/reset',
             'full-sync',
             'editions',
+            'editions/settings',
             'editions/conflicts',
             'editions/decide',
             'schedule',
@@ -116,6 +118,7 @@ export async function handle(request: Request, resource: 'version' | 'region') {
             'changes',
             'api-keys',
             'editions',
+            'editions/settings',
             'overseas',
             'full-sync',
         ].includes(path)
@@ -153,6 +156,12 @@ export async function handle(request: Request, resource: 'version' | 'region') {
             if (!body || typeof body !== 'object' || Array.isArray(body))
                 return result({ message: '请求体必须为对象' }, 400);
         }
+        if (path === 'editions/settings')
+            return result(
+                method === 'GET'
+                    ? editionSettings()
+                    : saveEditionSettings(body),
+            );
         await initialize();
         const access = new ApiAccessService(Mysql.client);
         if (method === 'GET' && path === 'api-keys')

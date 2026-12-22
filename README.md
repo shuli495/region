@@ -42,6 +42,8 @@ Next.js 和 数据脚本均会读取 `.env.local`。完整示例见 [.env.local.
 | `MINE_MYSQL_DATABASE` | 数据库名称，默认 region |
 | `MINE_MYSQL_USER` / `MINE_MYSQL_PASSWORD` | 数据库账号与密码 |
 | `REGION_ADMIN_TOKEN` | 可选的固定管理令牌，留空自动生成 |
+| `REGION_AUTO_UPDATE_ENABLED` | 启动时和每小时检查发行包，默认 `true` |
+| `REGION_UPDATE_URL` | 远程数据包根目录，留空使用本仓库 main 分支的 data 目录 |
 | `REGION_VERSION_CHECK_ENABLED` | 中国自动同步开关，设为 true 开启，默认关闭 |
 | `OVERSEAS_SYNC_ENABLED` | 海外自动同步开关，设为 true 开启，默认关闭 |
 | `REGION_RELEASE_DIRECTORY` | 发行目录，默认 data |
@@ -91,6 +93,16 @@ curl -G -H "X-API-Key: $REGION_API_KEY" 'http://localhost:3099/region/search' \
 已有 v20261027 的用户可使用 [data/patches](data/patches/) 下的 v20261221.jsonl.gz 配合新版清单更新。连续增量齐全时从本地已保存的基准回放；增量缺失时使用最新全量作为目标，仍进行三方合并。文件损坏时会停止并报告校验错误。此次净变化为新增 289,985 条、修改 342,262 条、移出 122,320 条。
 
 ### 使用 Git 中的更新
+
+### 自动更新 Git 数据包
+
+已安装发行基准后，服务自动读取 `full/release.json`，下载并校验本地缺少或损坏的全量分片，复用已有分片。无冲突时自动应用，有冲突时进入「数据同步 → 数据包」处理。空库需先初始化，待确认的分析结果会保留，手动回退的版本不会自动重装。
+
+在「配置 → 数据包自动更新」修改开关和地址，保存后直接写入项目根目录的 `.env.local`，下次检查生效，无需重启。后台保存需要项目根目录可写。这两项优先读取 `.env.local`，缺失时使用环境变量。
+
+更换仓库时，在 `.env.local` 设置 `REGION_UPDATE_URL=https://raw.githubusercontent.com/OWNER/REPO/main/data`，也可使用相同目录结构的可信 HTTPS 镜像。设置 `REGION_AUTO_UPDATE_ENABLED=false` 可关闭自动更新。请确保发行目录可写。
+
+### 手动安装 Git 数据包
 
 1. 拉取仓库，部署新代码并重启。后台读取小型发行清单。数据包版本独立于本地数据库的发布记录，自己的修改不会使后续更新被跳过。
 2. “数据同步 → 数据包 → 分析更新”。程序按已安装的发行基准、本地当前值和目标包最终值做三方合并。仅一边修改的字段自动采用该边，双方结果相同自动合并。差异按发行节点标识匹配，换码保留本地 ID；若新节点 ID 被自建节点使用，会另行分配并转换下级引用。
@@ -214,7 +226,7 @@ docker run --env-file .env.docker -p 3099:3099 \
   -v region-overseas:/home/node/.region/overseas region
 ```
 
-Docker 镜像包含应用、全量和增量数据包，空库也可从后台初始化。更新仓库数据包后需重新构建镜像。要在容器内生成 Git 发行包，请把仓库的 data 可写挂载到 /app/data，并确保 node 用户有权限。示例中的命名卷用于持久化采集缓存。
+Docker 镜像包含应用、全量和增量数据包，空库也可从后台初始化。自动更新写入容器内的发行目录，可挂载持久卷保存下载的数据包。要在容器内生成 Git 发行包，请把仓库的 data 可写挂载到 /app/data，并确保 node 用户有权限。示例中的命名卷用于持久化采集缓存。
 
 ## 备份与恢复
 

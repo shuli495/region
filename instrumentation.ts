@@ -15,12 +15,17 @@ export async function register() {
     };
     if (state.regionSchedule) return;
     state.regionSchedule = true;
+    let nextCheck = 0;
     const run = () => {
         void initialize()
             .then(async () => {
                 const state = await version.fullSync.status();
                 await version.distribution.flush().catch(console.error);
                 if (state.running || state.empty) return;
+                if (Date.now() >= nextCheck) {
+                    nextCheck = Date.now() + 3600000;
+                    void version.editions.checkUpdates().catch(console.error);
+                }
                 return Promise.all([
                     process.env.REGION_VERSION_CHECK_ENABLED === 'true'
                         ? version.checkNewVersion().catch(console.error)

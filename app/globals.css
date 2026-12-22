@@ -2866,6 +2866,16 @@ html {
 .edition-panel .tools {
     flex-wrap: wrap;
 }
+.edition-switch {
+    flex-direction: row;
+    align-items: center;
+}
+.update-settings {
+    display: grid;
+    gap: 20px;
+    max-width: 720px;
+    grid-template-columns: minmax(0, 1fr);
+}
 .edition-panel button[aria-pressed='true'] {
     background: var(--green);
     color: white;

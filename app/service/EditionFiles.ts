@@ -74,6 +74,9 @@ export async function manifest(): Promise<Index> {
         if (e.code === 'ENOENT') return { format: 1, releases: [] };
         throw e;
     }
+    return parseManifest(raw);
+}
+export function parseManifest(raw: string): Index {
     const data = JSON.parse(raw);
     if (
         data.format !== 1 ||
@@ -249,7 +252,7 @@ export async function auxiliary(c: PoolConnection) {
         ),
     };
 }
-async function fileHash(file: string) {
+export async function fileHash(file: string) {
     const h = createHash('sha256');
     for await (const b of fs.createReadStream(/* turbopackIgnore: true */ file))
         h.update(b);
@@ -267,6 +270,7 @@ function validateParts(full: Snapshot, count: number) {
     for (const [i, part] of full.parts.entries()) {
         const match = partPattern.exec(part.file);
         if (
+            typeof part.file !== 'string' ||
             !match ||
             (i === 0) !== (match[1] === 'version') ||
             names.has(part.file) ||

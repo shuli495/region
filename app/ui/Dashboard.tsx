@@ -7,6 +7,7 @@ import OverseasAdvice from './OverseasAdvice';
 import OverseasSyncPanel from './OverseasSyncPanel';
 import PublishBatch from './PublishBatch';
 import ReviewQueue, { reviewQueue } from './ReviewQueue';
+import SettingsPanel from './SettingsPanel';
 import EditionPanel from './EditionPanel';
 import RegionLogo from './RegionLogo';
 import RepositoryLink from './RepositoryLink';
@@ -488,6 +489,7 @@ export default function Dashboard() {
         { id: 'regions', icon: 'globe', title: t('区划数据') },
         { id: 'keys', icon: 'key', title: t('授权 Key') },
         { id: 'usage', icon: 'chart', title: t('用量统计') },
+        { id: 'settings', icon: 'settings', title: t('配置') },
     ] satisfies { id: string; icon: IconName; title: string }[];
     const active = tabs.find(
         (item) =>
@@ -967,6 +969,9 @@ export default function Dashboard() {
                             }}
                         />
                     </div>
+                )}
+                {tab === 'settings' && (
+                    <SettingsPanel key={accessRevision} api={api} />
                 )}
                 {(tab === 'keys' || tab === 'usage') && (
                     <ApiAccessPanel

@@ -29,6 +29,9 @@ import { align, merge, Decision, Issue, Mapping } from './EditionMerge';
 import { assertClean, nextVersion, registerAuto } from './DataHistoryService';
 import { readVersionState, recordGlobalVersion } from './GlobalVersion';
 
+import { editionSettings } from './EditionSettings';
+import { fetchIndex, installFiles, RemoteEdition } from './EditionDownload';
+
 const jobLock = 'region-edition';
 const requireClean = async (c: PoolConnection) => {
     await assertClean(c, 2);
@@ -200,7 +203,17 @@ export class EditionService {
         );
         return { saved: r.affectedRows };
     }
-    async run(body: Row, started?: () => void) {
+    async checkUpdates() {
+        const settings = editionSettings();
+        if (!settings.enabled) return;
+        const { installed, job } = await this.status();
+        if (!installed || Number(job?.running) || job?.status === 'preview')
+            return;
+        const remote = await fetchIndex(settings.url);
+        if (remote.index.releases.at(-1).version <= installed) return;
+        return this.run({ action: 'analyze' }, undefined, remote);
+    }
+    async run(body: Row, started?: () => void, remote?: RemoteEdition) {
         const action = body.action;
         if (
             ![
@@ -252,9 +265,25 @@ export class EditionService {
                     previous.status !== 'preview')
             )
                 throw Error('请先重新分析数据包');
+            const current = await state(c);
+            if (remote) {
+                const target = remote.index.releases.at(-1);
+                if (
+                    !current ||
+                    current.version >= target.version ||
+                    previous?.status === 'preview'
+                )
+                    return;
+                const [[rollback]]: any = await c.execute(
+                    "SELECT id FROM region_edition_history WHERE status='rolled_back' AND version>=? LIMIT 1",
+                    [target.version],
+                );
+                if (rollback) return;
+                await requireClean(c);
+                await installFiles(remote, current);
+            }
             const index = (await manifest()).releases;
             const latest = index.at(-1);
-            const current = await state(c);
             if (!['base', 'rollback', 'replay'].includes(action) && !latest)
                 throw Error('缺少发行数据包');
             if (current && !latest && action === 'base')
@@ -435,7 +464,7 @@ export class EditionService {
                         db.exec(
                             "CREATE INDEX local_code ON local(json_extract(data,'$[1]'));CREATE INDEX local_geo ON local(json_extract(data,'$[17]'))",
                         );
-                        if (action === 'apply')
+                        if (action === 'apply' || remote)
                             await saveRows(c, db, 'remote', 0, 'pending');
                         target.mapping = align(db, from.mapping);
                         ({ totals, issues } = merge(db, answers));
@@ -449,7 +478,11 @@ export class EditionService {
                         totals,
                         conflicts: issues.length,
                     };
-                    if (action === 'analyze') {
+                    if (action === 'analyze' && (!remote || issues.length)) {
+                        if (remote)
+                            await c.query(
+                                "DELETE FROM region_edition_chunk WHERE history_id=0 AND kind='pending'",
+                            );
                         await bulk(
                             c,
                             'INSERT INTO region_edition_conflict(token,item,risk) VALUES ?',
@@ -546,7 +579,11 @@ export class EditionService {
                     throw Error('发行清单已变化，请刷新');
             }
             const status =
-                action === 'analyze' && !plan.bound ? 'preview' : 'completed';
+                action === 'analyze' &&
+                !plan.bound &&
+                (!remote || plan.conflicts)
+                    ? 'preview'
+                    : 'completed';
             await c.execute(
                 'UPDATE region_edition_job SET status=?,progress=100,step=?,plan=? WHERE id=1',
                 [
